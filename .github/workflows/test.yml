@@ -97,14 +97,6 @@ jobs:
         with:
           persist-credentials: false
 
-      # The emulator's system image and its data partition need more room
-      # than a runner has left, so the toolchains that this job never uses
-      # are deleted first, and the data partition is kept small below.
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL
-          df -h /
-
       # The emulator needs hardware acceleration, and the runner's user may
       # not open /dev/kvm otherwise.
       - name: Enable KVM
@@ -148,7 +140,6 @@ jobs:
           api-level: 35
           target: google_apis
           arch: x86_64
-          disk-size: 4096M
           script: ./gradlew --console=plain ":$MODULE:connectedDebugAndroidTest" -Pandroid.testInstrumentationRunnerArguments.tinfoilIntegration=true ${TINFOIL_API_KEY:+"-Pandroid.testInstrumentationRunnerArguments.tinfoilApiKey=$TINFOIL_API_KEY"}
 
       # Only the HTML report and the JUnit XML are kept. The test runner's
@@ -226,11 +217,6 @@ jobs:
           fi
           echo "tinfoil-go-tag=$tag" >> "$GITHUB_OUTPUT"
           echo "conformance-commit=$commit" >> "$GITHUB_OUTPUT"
-
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL
-          df -h /
 
       - name: Enable KVM
         run: |
@@ -316,7 +302,6 @@ jobs:
           api-level: 35
           target: google_apis
           arch: x86_64
-          disk-size: 4096M
           working-directory: tinfoil-kt
           script: ./gradlew --console=plain :tinfoil:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=sh.tinfoil.internal.verification.ConformanceVectorTest
 
