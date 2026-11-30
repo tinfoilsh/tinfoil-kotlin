@@ -131,6 +131,9 @@ internal class EnclaveConnection(
         var withdrawn = false
     }
 
+    /** An attestation document that the caller obtained, and the nonce that it answers. */
+    private class Given(val document: ByteArray, val nonce: ByteArray)
+
     /** A verification in progress, shared by every caller that needs one while it runs. */
     private class Refresh {
         /** Null once the enclave is verified; otherwise why it was not. */
@@ -167,13 +170,17 @@ internal class EnclaveConnection(
     suspend fun ensureVerified(): VerificationReport = verified(force = false).report
 
     /**
-     * The report of a verification that is valid now, from a single attempt
-     * if the enclave has to be verified: a failure is not tried again. It is
-     * for an enclave that is one of several candidates, which the caller
-     * closes if it fails.
+     * Verifies [document], which the caller obtained as the enclave's
+     * attestation document for [nonce], and publishes the result as any
+     * verification's: one that passes carries requests without another
+     * verification. It makes one attempt, since another would need a new
+     * document for a new nonce, and it reports the attempt as any other.
+     * It is for an enclave that is one of several candidates, which has
+     * not been verified yet, and which the caller closes if it fails.
      */
     @Throws(TinfoilException::class)
-    suspend fun verifyOnce(): VerificationReport = verified(force = false, once = true).report
+    suspend fun verifyDocument(document: ByteArray, nonce: ByteArray): VerificationReport =
+        verified(force = true, given = Given(document, nonce)).report
 
     /** Verifies again, even when the current verification is still valid. */
     @Throws(TinfoilException::class)
@@ -330,9 +337,10 @@ internal class EnclaveConnection(
     /**
      * A state that is valid now. Callers that need a verification while one
      * runs share it, its failure included. Cancelling a caller ends only its
-     * own wait.
+     * own wait. A verification that this starts verifies [given] when it is
+     * set, and otherwise fetches a document.
      */
-    private suspend fun verified(force: Boolean, once: Boolean = false): State {
+    private suspend fun verified(force: Boolean, given: Given? = null): State {
         var forced = force
         while (true) {
             coroutineContext.ensureActive()
@@ -344,7 +352,7 @@ internal class EnclaveConnection(
                 if (valid != null) {
                     return valid
                 }
-                refresh ?: startRefresh(once)
+                refresh ?: startRefresh(given)
             }
             running.failure.await()?.let { throw it }
             // The new state can be rejected or replaced before this caller
@@ -354,7 +362,7 @@ internal class EnclaveConnection(
     }
 
     /** Called with the lock held. */
-    private fun startRefresh(once: Boolean): Refresh {
+    private fun startRefresh(given: Given?): Refresh {
         val starting = Refresh()
         refresh = starting
         // A refresh serves every waiting caller, so it runs under no single
@@ -365,7 +373,7 @@ internal class EnclaveConnection(
             val attempts = ArrayList<VerificationAttempt>()
             var failure: TinfoilException? = AttestationException("the verification did not complete")
             try {
-                failure = runRefresh(once, attempts)
+                failure = runRefresh(given, attempts)
             } finally {
                 synchronized(lock) {
                     if (refresh === starting) {
@@ -395,13 +403,13 @@ internal class EnclaveConnection(
      * keys that it once proved. Any other failure, such as a
      * [NetworkException], leaves that one in use until its deadline.
      */
-    private suspend fun runRefresh(once: Boolean, attempts: MutableList<VerificationAttempt>): TinfoilException? {
+    private suspend fun runRefresh(given: Given?, attempts: MutableList<VerificationAttempt>): TinfoilException? {
         // Refreshes run one at a time, so this is the state that the
         // refresh would replace.
         val replacing = synchronized(lock) { state }
         // An attempt that is tried again is the last verification until the
         // next one is decided.
-        val failure = attestAndPublish(once) { retried -> recordFailure(retried)?.let(attempts::add) }
+        val failure = attestAndPublish(given) { retried -> recordFailure(retried)?.let(attempts::add) }
         if (failure == null) {
             // Published together with the state.
             synchronized(lock) { last }?.let(attempts::add)
@@ -449,11 +457,16 @@ internal class EnclaveConnection(
      * Verifies the enclave and, if it passes, publishes the new state and
      * makes its report the last verification, together. Returns why the
      * enclave is not verified, or null if it is. [retried] is given the
-     * failure of each attempt that is tried again.
+     * failure of each attempt that is tried again. With [given], the one
+     * attempt verifies that document.
      */
-    private suspend fun attestAndPublish(once: Boolean, retried: (TinfoilException) -> Unit): TinfoilException? {
+    private suspend fun attestAndPublish(given: Given?, retried: (TinfoilException) -> Unit): TinfoilException? {
         val report = try {
-            if (once) attestor.attestOnce(enclave, pin) else attestor.attest(enclave, pin, retried)
+            if (given != null) {
+                attestor.attestDocument(enclave, pin, given.document, given.nonce)
+            } else {
+                attestor.attest(enclave, pin, retried)
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: TinfoilException) {
@@ -532,7 +545,7 @@ internal class EnclaveConnection(
             internals: Internals,
             /**
              * Whether [enclave] was proposed by something that is not
-             * trusted, such as a list of routers, and not named by the
+             * trusted, such as router discovery, and not named by the
              * caller. A direct connection to such a host is pinned to the
              * attested TLS key in every transport mode.
              */

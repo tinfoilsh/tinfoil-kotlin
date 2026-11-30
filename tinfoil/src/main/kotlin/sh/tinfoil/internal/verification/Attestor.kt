@@ -92,18 +92,6 @@ internal class Attestor(
             throw e.error
         }
 
-    /**
-     * A report as [attest] returns it, from one attempt: a failure is not
-     * tried again. It is for a caller that has other hosts to try.
-     */
-    @Throws(TinfoilException::class)
-    suspend fun attestOnce(host: String, pin: Pin): VerificationReport =
-        try {
-            attempt(host, pin)
-        } catch (e: Final) {
-            throw e.error
-        }
-
     private suspend fun attempt(host: String, pin: Pin): VerificationReport {
         val nonce = verifier.newNonce()
         val document = fetch(host, nonce)

@@ -45,8 +45,8 @@ class OpenAIOptionsTest {
     private val gateway = TestGateway()
     private val closeables = CopyOnWriteArrayList<AutoCloseable>()
 
-    /** Where a router list would be fetched from, if one were. */
-    private val listServer: MockWebServer = httpsServer(enclave.authority.issue()).also { server ->
+    /** Where a candidate router would be fetched from, if one were. */
+    private val endpointServer: MockWebServer = httpsServer(enclave.authority.issue()).also { server ->
         closeables += AutoCloseable { server.shutdown() }
     }
 
@@ -97,11 +97,11 @@ class OpenAIOptionsTest {
         assertSame(
             thrown,
             assertFailsWith<IllegalStateException> {
-                Client.create(KEY, { enclave.routerConnections(listServer.url("/routers")).router() }) { throw thrown }
+                Client.create(KEY, { enclave.routerConnections(endpointServer.url("/")).router() }) { throw thrown }
             },
         )
 
-        assertEquals(0, listServer.requestCount, "the drop-in client discovered nothing")
+        assertEquals(0, endpointServer.requestCount, "the drop-in client discovered nothing")
     }
 
     @Test

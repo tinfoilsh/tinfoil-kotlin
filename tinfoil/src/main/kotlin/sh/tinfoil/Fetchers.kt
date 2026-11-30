@@ -7,6 +7,7 @@ import sh.tinfoil.internal.transport.HttpSettings
 import sh.tinfoil.internal.transport.Urls
 import sh.tinfoil.internal.verification.DocumentFetcher
 import java.io.IOException
+import java.util.Objects
 
 /**
  * Obtains the attestation document of an enclave for a challenge nonce, in
@@ -24,9 +25,11 @@ import java.io.IOException
  * verification, and the first request then fails, because the host does
  * not hold the verified key.
  *
- * A client calls it for every verification: when it is created, whenever it
- * verifies again after an expiry or a key rotation, and, on the router
- * route, for each router that discovery tries and for the fallback.
+ * A client calls it for every verification that fetches a document: when
+ * it is created, whenever it verifies again after an expiry or a key
+ * rotation, and, on the router route, for the fallback. On the router
+ * route, the documents of the candidates that discovery tries come with
+ * the candidates instead; see [RouterAttestationFetcher].
  *
  * It runs in a coroutine that ends after 30 seconds. That coroutine is not
  * any one caller's, since one verification can serve many requests: a
@@ -116,76 +119,128 @@ public class AttestationRelay(url: String) : AttestationFetcher {
 }
 
 /**
- * Obtains the candidate routers for router discovery, in place of the
- * client's fetch of Tinfoil's list from `https://atc.tinfoil.sh/routers`:
- * the [fetchRouterList][RouterOptions.fetchRouterList] option of the router
- * client. [RouterListRelay] fetches through a relay; a function of the
- * caller's can do anything else.
+ * Obtains a candidate router for router discovery together with that
+ * router's attestation document, in place of the client's fetch from
+ * `https://atc.tinfoil.sh/router-attestation`: the
+ * [fetchRouterAttestation][RouterOptions.fetchRouterAttestation] option of
+ * the router client. [RouterAttestationRelay] fetches through a relay; a
+ * function of the caller's can do anything else.
  *
- * The list is not trusted: it only proposes hosts. Discovery shuffles a
- * copy of it, verifies each router that it tries, tries them for at most 30
- * seconds in all, and falls back to `inference.tinfoil.sh` when none
- * passes. Anything that it throws, or a list that it returns with no valid
- * host, counts as an empty list.
+ * Discovery calls it with a fresh challenge nonce for each candidate, and
+ * with the hosts that it has rejected so far in `exclude`, in the order that
+ * it rejected them. It returns the host of a router that `exclude` does not
+ * name, with an optional port, and that router's document for the nonce.
+ * Discovery verifies the document against the nonce as the document of that
+ * host, so the fetcher only proposes a candidate: it can make verification
+ * fail, but it cannot make a router pass that would not pass otherwise. A
+ * router that fails verification, or that does not present the TLS key that
+ * its document endorses, is excluded from the next call. Anything that it
+ * throws, a host that is not a host with an optional port, a host that was
+ * excluded and a document over 32 MiB end discovery with the fallback,
+ * `inference.tinfoil.sh`, and are not reported. The fallback, and the chosen
+ * router whenever the client verifies it again, are verified through the
+ * client's [fetchAttestation][RouterOptions.fetchAttestation], or directly,
+ * never through this.
  *
  * An attestation document does not name the host that serves it, so the
- * list's source is trusted not to name a host that would relay another
- * router's attestation: with [Transport.Ehbp] through a proxy, such a host
- * would receive the request headers, the API key included, although not
- * the sealed bodies.
+ * fetcher is trusted not to pair a host with another router's document:
+ * with [Transport.Ehbp] through a proxy, such a host would receive the
+ * request headers, the API key included, although not the sealed bodies.
+ * Without a proxy, the client's connections to the router are pinned to the
+ * TLS key that its document endorses, so such a host is passed over.
  *
  * It runs in the coroutine of the caller of `create`, so it ends when that
- * caller is cancelled, or once discovery's 30 seconds are over.
+ * caller is cancelled, after 30 seconds, or once discovery's 30 seconds are
+ * over. The caller's cancellation ends discovery without the fallback; any
+ * other `CancellationException` that it throws is a failure like any
+ * other. It must not call back into the client.
  */
-public fun interface RouterListFetcher {
-    /** The hosts of the candidate routers, each with an optional port. */
+public fun interface RouterAttestationFetcher {
+    /**
+     * A candidate router that [exclude] does not name, and its attestation
+     * document for [nonce], the challenge that the document must answer.
+     */
     @Throws(Exception::class)
-    public suspend fun fetchRouterList(): List<String>
+    public suspend fun fetchRouterAttestation(nonce: ByteArray, exclude: List<String>): RouterAttestation
 }
 
 /**
- * A [RouterListFetcher] that fetches the router list through a relay, such
- * as an endpoint on the application's own origin that forwards the request
- * to `https://atc.tinfoil.sh/routers`.
+ * A candidate router and its attestation document, as a
+ * [RouterAttestationFetcher] returns them. Neither is trusted.
  *
- * It sends `GET <url>/routers`, with the query parameters that a direct
- * fetch sends, of which this client sends none, and reads the response as a
- * direct fetch's: a JSON array of host strings, of at most 1 MiB, fetched
- * within 30 seconds and with no redirect to a URL that is not HTTPS. A
- * failure to fetch it is a [NetworkException], and a response that is not
- * such an array is an empty list.
+ * @param host The router's host, with an optional port, not a URL.
+ * @param document The bytes of the router's attestation document, which are
+ *   copied.
+ */
+public class RouterAttestation(
+    /** The router's host, with an optional port. */
+    public val host: String,
+    document: ByteArray,
+) {
+    private val content: ByteArray = document.copyOf()
+
+    /** The bytes of the router's attestation document, as a copy. */
+    public val document: ByteArray get() = content.copyOf()
+
+    /** The document's bytes themselves, which nothing outside this object holds. */
+    @get:JvmSynthetic
+    internal val documentBytes: ByteArray get() = content
+
+    override fun equals(other: Any?): Boolean =
+        this === other || (other is RouterAttestation && host == other.host && content.contentEquals(other.content))
+
+    override fun hashCode(): Int = Objects.hash(host, content.contentHashCode())
+
+    override fun toString(): String = "RouterAttestation(host=$host, document=${content.size} bytes)"
+}
+
+/**
+ * A [RouterAttestationFetcher] that fetches candidate routers through a
+ * relay, such as an endpoint on the application's own origin that forwards
+ * each request to `https://atc.tinfoil.sh/router-attestation` with the same
+ * query, and returns the status, the body and the `Tinfoil-Router-Host`
+ * header unchanged.
+ *
+ * It sends `GET <url>/router-attestation?nonce=<nonce>&exclude=<hosts>`,
+ * where `nonce` is the challenge in lowercase hex and `hosts` are the
+ * excluded hosts, each encoded as a query value, joined by commas, with
+ * `exclude` left out when there are none. It sends the SDK identity headers
+ * (`Tinfoil-SDK`, `Tinfoil-SDK-Version`) that a direct fetch sends, and
+ * nothing that identifies the caller. A `2xx` response's body is the
+ * document, and its `Tinfoil-Router-Host` header the router's host. It
+ * applies the bounds of a direct fetch: 30 seconds, 32 MiB, and no redirect
+ * to a URL that is not HTTPS. A failure to fetch, an error status, an
+ * oversized response, or a `Tinfoil-Router-Host` header that is missing,
+ * repeated or not a host with an optional port is a [NetworkException]. The
+ * relay only proposes candidates; see [RouterAttestationFetcher] for what
+ * it is trusted with.
  *
  * @param url The relay's URL, under the rules of [AttestationRelay]'s.
  * @throws ConfigurationException for a URL that [AttestationRelay] would
  *   refuse.
  */
-public class RouterListRelay(url: String) : RouterListFetcher {
+public class RouterAttestationRelay(url: String) : RouterAttestationFetcher {
     /** The relay's URL, ending with `/`. */
-    public val url: HttpUrl = Urls.routeUrl(url, "router list relay URL")
+    public val url: HttpUrl = Urls.routeUrl(url, "router attestation relay URL")
 
     /**
-     * Fetches the list through the relay, on connections of its own; a
-     * client that is given this relay fetches through it on the client's
-     * connections instead.
+     * Fetches a candidate and its document through the relay, on
+     * connections of its own; a client that is given this relay fetches
+     * through it on the client's connections instead.
      */
     @Throws(IOException::class, CancellationException::class)
-    override suspend fun fetchRouterList(): List<String> {
-        val fetcher = RouterDiscovery.listFetcher(HttpSettings())
+    override suspend fun fetchRouterAttestation(nonce: ByteArray, exclude: List<String>): RouterAttestation {
+        val fetcher = DocumentFetcher(HttpSettings())
         try {
-            return RouterDiscovery.parse(fetcher.fetch(listUrl, allowLoopbackHttp = true))
+            return RouterDiscovery.fetch(fetcher, url, nonce, exclude, allowLoopbackHttp = true)
         } finally {
             fetcher.close()
         }
     }
 
-    /** Where the list is fetched from. */
-    @get:JvmSynthetic
-    internal val listUrl: HttpUrl
-        get() = url.newBuilder().encodedPath(url.encodedPath + "routers").build()
-
-    override fun equals(other: Any?): Boolean = this === other || (other is RouterListRelay && url == other.url)
+    override fun equals(other: Any?): Boolean = this === other || (other is RouterAttestationRelay && url == other.url)
 
     override fun hashCode(): Int = url.hashCode()
 
-    override fun toString(): String = "RouterListRelay(url=$url)"
+    override fun toString(): String = "RouterAttestationRelay(url=$url)"
 }

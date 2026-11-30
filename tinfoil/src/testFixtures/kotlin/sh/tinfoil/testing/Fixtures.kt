@@ -304,7 +304,7 @@ internal fun standInVerifiers(
 }
 
 /**
- * Makes HTTP clients under a test's trust anchors, clock and router list in
+ * Makes HTTP clients under a test's trust anchors, clock and router endpoint in
  * place of the platform's, from options that were read already. It is how
  * the tests of another module put their own clients over a test server.
  */
@@ -409,23 +409,23 @@ public class TestEnclave(
             newVerifier = standInVerifiers(if (note == null) verifier else NotingVerifier(verifier, note), verifierRequests),
         )
 
-    /** Internals under which this enclave is the router that is chosen when [listUrl] names none that verifies. */
+    /** Internals under which this enclave is the router that is chosen when the endpoint at [endpoint] proposes none that verifies. */
     internal fun routerInternals(
-        listUrl: HttpUrl = NO_LIST,
+        endpoint: HttpUrl = NO_ENDPOINT,
         processSecret: UserCacheSecret.ProcessSecret = UserCacheSecret.PROCESS,
         note: ((String) -> Unit)? = null,
     ): Internals = Internals(
         http = HttpSettings(trust = authority.trust),
         clock = clock,
         retryDelay = 1.milliseconds,
-        discovery = RouterDiscovery.Settings(listUrl = listUrl, fallback = host),
+        discovery = RouterDiscovery.Settings(endpoint = endpoint, fallback = host),
         newVerifier = standInVerifiers(if (note == null) verifier else NotingVerifier(verifier, note), verifierRequests),
         processSecret = processSecret,
     )
 
     /**
      * A router client for which this enclave is the router: the one that is
-     * chosen when the list names none that verifies.
+     * chosen when discovery proposes none that verifies.
      */
     internal suspend fun router(
         transport: Transport = Transport.Tls,
@@ -447,7 +447,7 @@ public class TestEnclave(
         TestConnections(internals(note = note))
 
     /** What makes clients as [routerInternals] has them made. */
-    public fun routerConnections(listUrl: HttpUrl = NO_LIST): TestConnections = TestConnections(routerInternals(listUrl))
+    public fun routerConnections(endpoint: HttpUrl = NO_ENDPOINT): TestConnections = TestConnections(routerInternals(endpoint))
 
     internal suspend fun client(
         enclave: String = host,
@@ -473,5 +473,5 @@ public class TestEnclave(
     }
 }
 
-/** A list URL that nothing answers, so that discovery falls back. */
-private val NO_LIST: HttpUrl = "https://localhost:1/routers".toHttpUrl()
+/** A router endpoint that nothing answers, so that discovery falls back. */
+private val NO_ENDPOINT: HttpUrl = "https://localhost:1/".toHttpUrl()

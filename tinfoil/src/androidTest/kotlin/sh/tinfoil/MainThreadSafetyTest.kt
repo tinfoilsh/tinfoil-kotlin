@@ -201,10 +201,10 @@ class MainThreadSafetyTest {
     }
 
     @Test
-    fun aRouterClientCreatedOnTheMainThreadIsGivenARouterFromTheList() {
+    fun aRouterClientCreatedOnTheMainThreadIsGivenADiscoveredRouter() {
         requireLive()
         // A fallback that cannot be reached: the client can only have come
-        // from the list.
+        // from discovery.
         val internals = Internals(discovery = RouterDiscovery.Settings(fallback = "fallback.invalid"))
 
         val client = fromMain { RouterHttpClient.create(internals) { } }
