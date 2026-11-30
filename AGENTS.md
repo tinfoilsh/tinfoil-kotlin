@@ -70,6 +70,11 @@ A task that is named without a module runs in both modules; `:tinfoil:` or
   instrumentation argument `tinfoilIntegration` is `true`:
   `-Pandroid.testInstrumentationRunnerArguments.tinfoilIntegration=true`.
   Run them after a change to verification, the TLS pin or the transports.
+- CI (`.github/workflows/test.yml`) runs the unit tests, lint and the API
+  check, and, on emulators, the instrumented tests of both modules with
+  `tinfoilIntegration=true` and the conformance tests. The tests that need
+  an API key run there only when the repository has the secret
+  `TINFOIL_API_KEY`.
 - `./gradlew lintRelease` must pass; warnings are errors.
 - `./gradlew apiCheck` compares the public API of each module with its
   dump, `tinfoil/api/tinfoil.api` and
