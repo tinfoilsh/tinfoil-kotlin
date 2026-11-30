@@ -77,6 +77,22 @@ internal class Attestor(
     }
 
     /**
+     * A report as [attest] returns it, from [document], which the caller
+     * obtained as [host]'s attestation document for [nonce], a nonce that
+     * the caller chose with [AttestationVerifier.newNonce]: the steps are
+     * those that a document that [fetch] obtains goes through. It makes one
+     * attempt, since another would need a new document for a new nonce. It
+     * is for a router that discovery obtained together with its document.
+     */
+    @Throws(TinfoilException::class)
+    suspend fun attestDocument(host: String, pin: Pin, document: ByteArray, nonce: ByteArray): VerificationReport =
+        try {
+            appraise(host, pin, document, nonce)
+        } catch (e: Final) {
+            throw e.error
+        }
+
+    /**
      * A report as [attest] returns it, from one attempt: a failure is not
      * tried again. It is for a caller that has other hosts to try.
      */
@@ -91,6 +107,11 @@ internal class Attestor(
     private suspend fun attempt(host: String, pin: Pin): VerificationReport {
         val nonce = verifier.newNonce()
         val document = fetch(host, nonce)
+        return appraise(host, pin, document, nonce)
+    }
+
+    /** Verifies [document], [host]'s for [nonce], and runs every check on its result. */
+    private suspend fun appraise(host: String, pin: Pin, document: ByteArray, nonce: ByteArray): VerificationReport {
         coroutineContext.ensureActive()
         val report = try {
             verifier.verify(document, nonce, pin)
