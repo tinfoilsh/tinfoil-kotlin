@@ -113,22 +113,25 @@ A task that is named without a module runs in both modules; `:tinfoil:` or
   framing here. A request with a body leaves sealed or not at all, cleartext
   HTTP is for a loopback proxy URL only, and a response that was not sealed
   is never presented as the enclave's.
-- The router list is untrusted: it only proposes hosts, and each is verified
-  against the router's pin like any enclave. Nothing read from it may relax
-  a check, choose a pin, or be parsed with code that recurses on its input.
-  An attestation document is not tied to the host that served it, so a
-  listed host is reached directly only over connections that are pinned to
-  its attested TLS key, in both transport modes. Discovery always runs, a
-  proxy and the fetchers included; through an EHBP proxy a chosen router is
-  named to the proxy, so the list's source is trusted with the request
-  headers there, a risk that the spec accepts and the docs state.
-- Attestation documents and router lists that `fetchAttestation` and
-  `fetchRouterList` obtain are untrusted, as fetched ones are: a document is
-  verified against its nonce, the trust and the policy, and a list only
-  proposes hosts. A fetcher's error is classified where it is called: an
-  SDK exception keeps its category, anything else is a `NetworkException`
-  that keeps it as its cause, and a `CancellationException` is the caller's
-  only when the caller's coroutine is cancelled. A timeout of the SDK's own
+- The router source is untrusted: each fetch only proposes a host together
+  with its attestation document, which is verified against the nonce that
+  discovery chose for it and against the router's pin, like any enclave's.
+  Nothing read from it may relax a check or choose a pin. An attestation
+  document is not tied to the host that served it, so a proposed host is
+  reached directly only over connections that are pinned to its attested
+  TLS key, in both transport modes. Discovery always runs, a proxy and the
+  fetchers included; through an EHBP proxy a chosen router is named to the
+  proxy, so the router source is trusted with the request headers there, a
+  risk that the spec accepts and the docs state.
+- Attestation documents and candidate routers that `fetchAttestation` and
+  `fetchRouterAttestation` obtain are untrusted, as fetched ones are: a
+  document is verified against its nonce, the trust and the policy, and a
+  candidate only proposes a host. An attestation fetcher's error is
+  classified where it is called: an SDK exception keeps its category,
+  anything else is a `NetworkException` that keeps it as its cause, and a
+  `CancellationException` is the caller's only when the caller's coroutine
+  is cancelled. A router fetcher's error is never reported: it ends
+  discovery with the fallback, unless it is the caller's cancellation. A timeout of the SDK's own
   is never left to pass for the caller's cancellation. Relay URLs follow
   the rules for proxy URLs and are checked when the relay is made.
 - A request body is changed only to add the user cache secret, on the

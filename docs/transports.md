@@ -44,10 +44,9 @@ What this mode does not protect:
   attested key in this mode too. With a proxy, which makes the connection to
   the router itself, the router that discovery chose is named to the proxy.
   An attestation document is not tied to the host that serves it, so the
-  source of the router list, Tinfoil's or yours, is then trusted not to name
-  a host that would pass on another router's attestation: such a host would
-  receive the request headers, the API key among them, though not the
-  sealed bodies.
+  router source, Tinfoil's or yours, is then trusted not to pair a host with
+  another router's attestation document: such a host would receive the
+  request headers, the API key among them, though not the sealed bodies.
 - A response with an error status of 400 or above may come from the proxy and
   not from the enclave. A response that the enclave did not seal is
   authenticated by nothing.
@@ -71,38 +70,48 @@ the full rules.
 ## Relays
 
 By default, a client fetches each attestation document directly from the
-enclave, and the router client fetches its list of candidate routers from
-`https://atc.tinfoil.sh/routers`. The `fetchAttestation` option of the
-enclave and router clients, and the `fetchRouterList` option of the router
-client, change how they are obtained, so that, together with a proxy, a
-client reaches only your own origin: for a device that should not reveal
-its address to enclaves, or a network that allows one destination.
+enclave, and the router client fetches each candidate router, together with
+that router's attestation document, from
+`https://atc.tinfoil.sh/router-attestation`. The `fetchAttestation` option
+of the enclave and router clients, and the `fetchRouterAttestation` option
+of the router client, change how they are obtained, so that, together with
+a proxy, a client reaches only your own origin: for a device that should
+not reveal its address to enclaves, or a network that allows one
+destination.
 
 ```kotlin
 val client = RouterHttpClient.create {
     transport = Transport.Ehbp(proxyUrl = "https://app.example/tinfoil/proxy")
     fetchAttestation = AttestationRelay("https://app.example/tinfoil")
-    fetchRouterList = RouterListRelay("https://app.example/tinfoil")
+    fetchRouterAttestation = RouterAttestationRelay("https://app.example/tinfoil")
 }
 ```
 
 `AttestationRelay(url)` sends
 `GET <url>/.well-known/tinfoil-attestation?nonce=<hex>&enclave=<host>`, which
 the relay forwards to `https://<host>/.well-known/tinfoil-attestation?nonce=<hex>`,
-returning the body unchanged. `RouterListRelay(url)` sends `GET <url>/routers`,
-which the relay forwards to `https://atc.tinfoil.sh/routers`. A relay should
-forward only to the enclave hosts that the application expects, so that it
-is not an open proxy. A relay URL follows the rules of a proxy URL, and is
-checked when the relay is made. Any other function can take either place:
-`fetchAttestation = AttestationFetcher { host, nonce -> ... }`.
+returning the body unchanged. `RouterAttestationRelay(url)` sends
+`GET <url>/router-attestation?nonce=<hex>[&exclude=<hosts>]`, which the relay
+forwards to `https://atc.tinfoil.sh/router-attestation` with the same query,
+returning the status, the body and the `Tinfoil-Router-Host` header
+unchanged. A relay should forward attestation requests only to the enclave
+hosts that the application expects, so that it is not an open proxy. A
+relay URL follows the rules of a proxy URL, and is checked when the relay is
+made. Any other function can take either place:
+`fetchAttestation = AttestationFetcher { host, nonce -> ... }`, or
+`fetchRouterAttestation = RouterAttestationFetcher { nonce, exclude -> ... }`,
+which returns a `RouterAttestation(host, document)`.
 
 Neither option changes what is trusted. Every document is verified as a
-fetched one is, and the list only proposes routers: discovery always runs,
-tries a shuffled copy of the list, verifies each router that it tries, and
-falls back to `inference.tinfoil.sh`. A fetcher's failure is a
+fetched one is, and a router fetch only proposes a candidate: discovery
+always runs, verifies each candidate's document against the nonce that it
+chose for it, excludes each router that fails from the next fetch, and
+falls back to `inference.tinfoil.sh` when a fetch fails. The fallback, and
+the chosen router whenever it is verified again, are verified through
+`fetchAttestation`, or directly. An attestation fetcher's failure is a
 `NetworkException` that keeps it as its cause, unless it is already one of
-this SDK's exceptions, and a router list that cannot be obtained counts as
-empty.
+this SDK's exceptions; a router fetcher's failure is not reported, and
+leaves the fallback.
 
 ## Session recovery
 
