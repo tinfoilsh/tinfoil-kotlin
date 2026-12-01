@@ -147,10 +147,12 @@ public class AttestationRelay(url: String) : AttestationFetcher {
  * cannot come back under an alias: a DNS name or IPv4 address, made of
  * labels of ASCII letters, digits and `-` that are separated by single dots,
  * with no empty label and no trailing dot, each label at most 63 characters
- * and the name at most 253; or an IPv6 address in brackets, in its canonical
- * RFC 5952 form, with no zone. Either may be followed by `:` and a port from
- * 1 to 65535 in decimal digits with no leading zero. Nothing else is
- * accepted, `%` and `,` included. Hosts are compared without regard to case.
+ * and the name at most 253, where a name whose last label is all digits or
+ * begins with `0x` or `0X` must be an IPv4 address in dotted-decimal form,
+ * four labels from 0 to 255 with no leading zero; or an IPv6 address in
+ * brackets, in its canonical RFC 5952 form, with no zone. Either may be
+ * followed by `:` and a port from 1 to 65535 in decimal digits with no
+ * leading zero. Nothing else is accepted, `%` and `,` included. Hosts are compared without regard to case.
  *
  * An attestation document does not name the host that serves it, so the
  * fetcher is trusted not to pair a host with another router's document:

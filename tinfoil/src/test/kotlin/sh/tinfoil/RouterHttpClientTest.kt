@@ -422,6 +422,7 @@ class RouterHttpClientTest {
             "router.example", "ROUTER.example", "router.example:8443", "a", "192.0.2.1", "192.0.2.1:443",
             "[2001:db8::1]", "[2001:DB8::1]:443", "[::1]", "a".repeat(63) + ".example", "a.example:65535",
             (1..63).joinToString(".") { "abc" }.take(253).trimEnd('.'),
+            "0.0.0.0", "255.255.255.255", "1x.example", "a.0b",
         )
         for (host in accepted) {
             assertTrue(RouterDiscovery.isRouterHost(host), host)
@@ -433,6 +434,9 @@ class RouterHttpClientTest {
             "[2001:db8:0:0:0:0:0:1]", "[192.0.2.1]", "[::1", "[::1]x", "[::1]:0", "a.example:", "a.example:0",
             "a.example:0443", "a.example:65536", "a.example:+443", "a:b:c", "a".repeat(64) + ".example",
             (1..64).joinToString(".") { "abc" }.take(254),
+            // A name that ends in a number must be one dotted-decimal IPv4
+            // address.
+            "127.1", "127.000.0.1", "256.0.0.1", "1.2.3.4.5", "0x7f.0.0.1", "a.0x7f", "a.0X7F", "a.123", "01.2.3.4",
         )
         for (host in rejected) {
             assertFalse(RouterDiscovery.isRouterHost(host), host)

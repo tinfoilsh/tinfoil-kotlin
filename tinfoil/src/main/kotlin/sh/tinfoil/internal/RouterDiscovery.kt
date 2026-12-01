@@ -268,7 +268,10 @@ internal class RouterDiscovery(
          * name or IPv4 address, made of labels of ASCII letters, digits and
          * `-` that are separated by single dots, with no empty label and no
          * trailing dot, each label at most 63 characters and the name at
-         * most 253; or an IPv6 address in brackets, in its canonical RFC 5952
+         * most 253, where a name whose last label is all digits or begins
+         * with `0x` or `0X` must be an IPv4 address in dotted-decimal form,
+         * four labels from 0 to 255 with no leading zero; or an IPv6 address
+         * in brackets, in its canonical RFC 5952
          * form, compared without regard to case, with no zone. Either may be
          * followed by `:` and a port from 1 to 65535 in decimal digits with no
          * leading zero. Nothing else is accepted, `%` and `,` included. The
@@ -310,7 +313,16 @@ internal class RouterDiscovery(
             if (name.length > MAX_NAME_LENGTH) {
                 return false
             }
-            return name.split('.').all { label ->
+            val labels = name.split('.')
+            // URL parsers read a name that ends in a number as an IPv4
+            // address, in any of several spellings (127.1, 0x7f.0.0.1,
+            // 127.000.0.1), so such a name must be the one dotted-decimal
+            // spelling.
+            val last = labels.last()
+            if (isDigits(last) || last.startsWith("0x", ignoreCase = true)) {
+                return isDottedDecimal(labels)
+            }
+            return labels.all { label ->
                 label.isNotEmpty() && label.length <= MAX_LABEL_LENGTH &&
                     label.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' }
             }
@@ -330,6 +342,14 @@ internal class RouterDiscovery(
             // written as an IPv6 address.
             return parsed.host.contains(':') && parsed.host.equals(literal, ignoreCase = true)
         }
+
+        /** Whether [labels] are the four octets of an IPv4 address, each from 0 to 255 with no leading zero. */
+        private fun isDottedDecimal(labels: List<String>): Boolean =
+            labels.size == 4 && labels.all { label ->
+                isDigits(label) && label.length <= 3 && (label.length == 1 || label[0] != '0') && label.toInt() <= 255
+            }
+
+        private fun isDigits(text: String): Boolean = text.isNotEmpty() && text.all { it in '0'..'9' }
 
         /** Whether [text] is a port from 1 to 65535 in decimal digits with no leading zero. */
         private fun isPort(text: String): Boolean {
