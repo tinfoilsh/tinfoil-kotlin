@@ -21,18 +21,18 @@
         resolves it through the .module file, and checks that file and the
         jar on every build.
       -->
-      <component group="com.github.tinfoilsh" name="encrypted-http-body-protocol" version="v0.7.0">
-         <artifact name="encrypted-http-body-protocol-v0.7.0.jar">
-            <sha256 value="f9567bd35e78afd8d84cebb2ef4b8fef06d89d85965cf54e515d4534e85f8de2" origin="downloaded from JitPack; against a local build of the tag, 26 of its 30 entries are byte-identical and the other four, the classes of its one Java source, have the same bytecode"/>
+      <component group="com.github.tinfoilsh" name="encrypted-http-body-protocol" version="v0.7.1">
+         <artifact name="encrypted-http-body-protocol-v0.7.1.jar">
+            <sha256 value="f9567bd35e78afd8d84cebb2ef4b8fef06d89d85965cf54e515d4534e85f8de2" origin="downloaded from JitPack; byte-identical to the v0.7.0 jar, which was compared against a local build of its tag (26 of its 30 entries byte-identical, the other four, the classes of its one Java source, with the same bytecode); v0.7.1 changes no Kotlin or Java source"/>
          </artifact>
-         <artifact name="encrypted-http-body-protocol-v0.7.0.module">
-            <sha256 value="0b8a3e80fac1f5490c6f8971659b4d6f8b7a33efb58adf1525a97901a8bf59ed" origin="downloaded from JitPack"/>
+         <artifact name="encrypted-http-body-protocol-v0.7.1.module">
+            <sha256 value="e4e601fc29bcbf2f0568e3f23ed36e10009446b725e3a607827b06ea28c2edfb" origin="downloaded from JitPack; declares bcprov-jdk18on 1.85"/>
          </artifact>
-         <artifact name="encrypted-http-body-protocol-v0.7.0.pom">
-            <sha256 value="f3f481aad1aa8282b892ae5aeab204d2439960a395318ae98adef753931e3df6" origin="downloaded from JitPack"/>
+         <artifact name="encrypted-http-body-protocol-v0.7.1.pom">
+            <sha256 value="7e313c47189e405464f935901ac371647d3157b4d193e04715d3f662471f6b44" origin="downloaded from JitPack; declares bcprov-jdk18on 1.85"/>
          </artifact>
-         <artifact name="encrypted-http-body-protocol-v0.7.0-sources.jar">
-            <sha256 value="416ea43bd49a92cef3a50db86e3c9e76d181f25764a1209b59d982a6a0d4ed5a" origin="downloaded from JitPack; identical to a local build of the tag"/>
+         <artifact name="encrypted-http-body-protocol-v0.7.1-sources.jar">
+            <sha256 value="416ea43bd49a92cef3a50db86e3c9e76d181f25764a1209b59d982a6a0d4ed5a" origin="downloaded from JitPack; byte-identical to the v0.7.0 sources jar, which is identical to a local build of its tag"/>
          </artifact>
       </component>
    </components>
