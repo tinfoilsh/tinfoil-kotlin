@@ -416,6 +416,44 @@ class RouterHttpClientTest {
         assertEquals(routerPin, RouterDiscovery.ROUTER_PIN)
     }
 
+    @Test
+    fun aRouterHostIsAcceptedInOnlyOneSpelling() {
+        val accepted = listOf(
+            "router.example", "ROUTER.example", "router.example:8443", "a", "192.0.2.1", "192.0.2.1:443",
+            "[2001:db8::1]", "[2001:DB8::1]:443", "[::1]", "a".repeat(63) + ".example", "a.example:65535",
+            (1..63).joinToString(".") { "abc" }.take(253).trimEnd('.'),
+        )
+        for (host in accepted) {
+            assertTrue(RouterDiscovery.isRouterHost(host), host)
+        }
+        val rejected = listOf(
+            "", "router-%61.example", "a.example%3A443", "a.example,b.example", "a.example, b.example", "a.example.",
+            "a..example", ".a.example", "a_b.example", "router .example", "https://a.example", "a.example/path",
+            "user@a.example", "a.example?q", "a.example#f", "[fe80::1%25en0]", "[fe80::1%en0]", "[2001:0db8::1]",
+            "[2001:db8:0:0:0:0:0:1]", "[192.0.2.1]", "[::1", "[::1]x", "[::1]:0", "a.example:", "a.example:0",
+            "a.example:0443", "a.example:65536", "a.example:+443", "a:b:c", "a".repeat(64) + ".example",
+            (1..64).joinToString(".") { "abc" }.take(254),
+        )
+        for (host in rejected) {
+            assertFalse(RouterDiscovery.isRouterHost(host), host)
+        }
+        assertFalse(RouterDiscovery.isRouterHost(null))
+    }
+
+    @Test
+    fun anAliasOfAnExcludedRouterEndsDiscovery() = test {
+        val bad = Router().unverifiable()
+        val port = bad.server.port
+        serveEndpoint { request ->
+            val host = if (asked.size == 1) bad.host else "local%68ost:$port"
+            bad.attestation(nonceOf(request)).setHeader(HOST_HEADER, host)
+        }
+
+        assertEquals(fallback.host, client().enclave)
+        assertEquals(2, asked.size)
+        assertEquals(1 + fallback.fetches.get(), verifier.nonces.size, "the alias was not verified")
+    }
+
     // Falling back.
 
     @Test

@@ -129,18 +129,28 @@ public class AttestationRelay(url: String) : AttestationFetcher {
  * Discovery calls it with a fresh challenge nonce for each candidate, and
  * with the hosts that it has rejected so far in `exclude`, in the order that
  * it rejected them. It returns the host of a router that `exclude` does not
- * name, with an optional port, and that router's document for the nonce.
+ * name, a router host as described below, and that router's document for
+ * the nonce.
  * Discovery verifies the document against the nonce as the document of that
  * host, so the fetcher only proposes a candidate: it can make verification
  * fail, but it cannot make a router pass that would not pass otherwise. A
  * router that fails verification, or that does not present the TLS key that
  * its document endorses, is excluded from the next call. Anything that it
- * throws, a host that is not a host with an optional port, a host that was
- * excluded and a document over 32 MiB end discovery with the fallback,
+ * throws, a host that is not a router host, a host that was excluded and a
+ * document over 32 MiB end discovery with the fallback,
  * `inference.tinfoil.sh`, and are not reported. The fallback, and the chosen
  * router whenever the client verifies it again, are verified through the
  * client's [fetchAttestation][RouterOptions.fetchAttestation], or directly,
  * never through this.
+ *
+ * A router host has one accepted spelling, so that an excluded router
+ * cannot come back under an alias: a DNS name or IPv4 address, made of
+ * labels of ASCII letters, digits and `-` that are separated by single dots,
+ * with no empty label and no trailing dot, each label at most 63 characters
+ * and the name at most 253; or an IPv6 address in brackets, in its canonical
+ * RFC 5952 form, with no zone. Either may be followed by `:` and a port from
+ * 1 to 65535 in decimal digits with no leading zero. Nothing else is
+ * accepted, `%` and `,` included. Hosts are compared without regard to case.
  *
  * An attestation document does not name the host that serves it, so the
  * fetcher is trusted not to pair a host with another router's document:
@@ -168,7 +178,8 @@ public fun interface RouterAttestationFetcher {
  * A candidate router and its attestation document, as a
  * [RouterAttestationFetcher] returns them. Neither is trusted.
  *
- * @param host The router's host, with an optional port, not a URL.
+ * @param host The router's host, with an optional port, not a URL, in the
+ *   one spelling that [RouterAttestationFetcher] describes.
  * @param document The bytes of the router's attestation document, which are
  *   copied.
  */
@@ -211,7 +222,8 @@ public class RouterAttestation(
  * applies the bounds of a direct fetch: 30 seconds, 32 MiB, and no redirect
  * to a URL that is not HTTPS. A failure to fetch, an error status, an
  * oversized response, or a `Tinfoil-Router-Host` header that is missing,
- * repeated or not a host with an optional port is a [NetworkException]. The
+ * repeated or not a router host as [RouterAttestationFetcher] describes it
+ * is a [NetworkException]. The
  * relay only proposes candidates; see [RouterAttestationFetcher] for what
  * it is trusted with.
  *

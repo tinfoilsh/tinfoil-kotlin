@@ -7,6 +7,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import sh.tinfoil.ConfigurationException
 import sh.tinfoil.NetworkException
 import sh.tinfoil.Pin
@@ -93,7 +94,7 @@ internal class RouterDiscovery(
      * connected to or presents another TLS key than the attested one.
      *
      * A fetch that fails ends discovery: an error from the source, a host
-     * that is missing, is not a host with an optional port or was excluded,
+     * that is missing, is not a router host ([isRouterHost]) or was excluded,
      * and a document over [MAX_DOCUMENT_BYTES]. So does the end of the
      * budget. The caller's cancellation is thrown, and leaves no fallback.
      *
@@ -172,7 +173,7 @@ internal class RouterDiscovery(
             return null
         }
         val host = fetched.host
-        if (!isHost(host) || exclude.any { it.equals(host, ignoreCase = true) }) {
+        if (!isRouterHost(host) || exclude.any { it.equals(host, ignoreCase = true) }) {
             return null
         }
         if (fetched.documentBytes.size > MAX_DOCUMENT_BYTES) {
@@ -238,7 +239,7 @@ internal class RouterDiscovery(
          * endpoint that is mounted at [base], with [fetcher], over HTTPS, or
          * over HTTP to a relay on this machine when [allowLoopbackHttp] is
          * set. A response whose [HOST_HEADER] is missing, repeated or not a
-         * host with an optional port is a [NetworkException], as is any
+         * router host ([isRouterHost]) is a [NetworkException], as is any
          * other failure to fetch it.
          */
         @Throws(TinfoilException::class)
@@ -255,18 +256,26 @@ internal class RouterDiscovery(
                 ?: throw NetworkException(
                     if (hosts.isEmpty()) "the router fetch named no router: no $HOST_HEADER header" else "the router fetch named more than one router",
                 )
-            if (!isHost(host)) {
-                throw NetworkException("the router fetch named a router that is not a host with an optional port")
+            if (!isRouterHost(host)) {
+                throw NetworkException("the router fetch named a router host that is not in its one accepted form")
             }
             return RouterAttestation(host, response.body)
         }
 
         /**
-         * Whether [host] is a host with an optional port that forms an
-         * HTTPS origin with nothing else, as an enclave is named.
+         * Whether [host] is a router host in its one accepted spelling, so
+         * that an excluded router cannot come back under an alias: a DNS
+         * name or IPv4 address, made of labels of ASCII letters, digits and
+         * `-` that are separated by single dots, with no empty label and no
+         * trailing dot, each label at most 63 characters and the name at
+         * most 253; or an IPv6 address in brackets, in its canonical RFC 5952
+         * form, compared without regard to case, with no zone. Either may be
+         * followed by `:` and a port from 1 to 65535 in decimal digits with no
+         * leading zero. Nothing else is accepted, `%` and `,` included. The
+         * host must also name an HTTPS origin as an enclave's host does.
          */
-        private fun isHost(host: String?): Boolean {
-            if (host.isNullOrEmpty()) {
+        fun isRouterHost(host: String?): Boolean {
+            if (host.isNullOrEmpty() || !isStrictRouterHost(host)) {
                 return false
             }
             return try {
@@ -276,6 +285,63 @@ internal class RouterDiscovery(
                 false
             }
         }
+
+        private fun isStrictRouterHost(host: String): Boolean {
+            if (host.startsWith("[")) {
+                val end = host.indexOf(']')
+                if (end < 0) {
+                    return false
+                }
+                val literal = host.substring(1, end)
+                val rest = host.substring(end + 1)
+                if (!isCanonicalIpv6(literal)) {
+                    return false
+                }
+                return rest.isEmpty() || (rest.startsWith(":") && isPort(rest.substring(1)))
+            }
+            var name = host
+            val colon = host.lastIndexOf(':')
+            if (colon >= 0) {
+                if (!isPort(host.substring(colon + 1))) {
+                    return false
+                }
+                name = host.substring(0, colon)
+            }
+            if (name.length > MAX_NAME_LENGTH) {
+                return false
+            }
+            return name.split('.').all { label ->
+                label.isNotEmpty() && label.length <= MAX_LABEL_LENGTH &&
+                    label.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' }
+            }
+        }
+
+        /**
+         * Whether [literal] is an IPv6 address, without a zone, written as
+         * RFC 5952 writes it, compared without regard to case. The URL
+         * parser writes an IPv6 host in that form.
+         */
+        private fun isCanonicalIpv6(literal: String): Boolean {
+            if (literal.isEmpty() || !literal.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }) {
+                return false
+            }
+            val parsed = "https://[$literal]/".toHttpUrlOrNull() ?: return false
+            // A host that the parser reads as an IPv4 address was not
+            // written as an IPv6 address.
+            return parsed.host.contains(':') && parsed.host.equals(literal, ignoreCase = true)
+        }
+
+        /** Whether [text] is a port from 1 to 65535 in decimal digits with no leading zero. */
+        private fun isPort(text: String): Boolean {
+            if (text.isEmpty() || text.length > 5 || text[0] == '0' || !text.all { it in '0'..'9' }) {
+                return false
+            }
+            return text.toInt() <= MAX_PORT
+        }
+
+        private const val MAX_NAME_LENGTH = 253
+        private const val MAX_LABEL_LENGTH = 63
+        private const val MAX_PORT = 65535
 
         /**
          * [text] encoded as a query value: every byte of its UTF-8 but the
