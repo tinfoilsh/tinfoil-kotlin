@@ -419,8 +419,8 @@ class RouterHttpClientTest {
     @Test
     fun aRouterHostIsAcceptedInOnlyOneSpelling() {
         val accepted = listOf(
-            "router.example", "ROUTER.example", "router.example:8443", "a", "192.0.2.1", "192.0.2.1:443",
-            "[2001:db8::1]", "[2001:DB8::1]:443", "[::1]", "a".repeat(63) + ".example", "a.example:65535",
+            "router.example", "ROUTER.example", "router.example:8443", "a", "192.0.2.1", "192.0.2.1:8443",
+            "[2001:db8::1]", "[2001:DB8::1]:8443", "[::1]", "a.example:444", "a.example:4430", "a".repeat(63) + ".example", "a.example:65535",
             (1..63).joinToString(".") { "abc" }.take(253).trimEnd('.'),
             "0.0.0.0", "255.255.255.255", "1x.example", "a.0b",
         )
@@ -434,6 +434,8 @@ class RouterHttpClientTest {
             "[2001:db8:0:0:0:0:0:1]", "[192.0.2.1]", "[::1", "[::1]x", "[::1]:0", "a.example:", "a.example:0",
             "a.example:0443", "a.example:65536", "a.example:+443", "a:b:c", "a".repeat(64) + ".example",
             (1..64).joinToString(".") { "abc" }.take(254),
+            // The default port is left out, and IPv4-mapped IPv6 is refused.
+            "a.example:443", "[::1]:443", "192.0.2.1:443", "[::ffff:192.0.2.1]", "[::ffff:c000:201]", "[::FFFF:192.0.2.1]:8443",
             // A name that ends in a number must be one dotted-decimal IPv4
             // address.
             "127.1", "127.000.0.1", "256.0.0.1", "1.2.3.4.5", "0x7f.0.0.1", "a.0x7f", "a.0X7F", "a.123", "01.2.3.4",

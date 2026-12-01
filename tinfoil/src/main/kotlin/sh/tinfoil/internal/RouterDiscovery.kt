@@ -271,11 +271,12 @@ internal class RouterDiscovery(
          * most 253, where a name whose last label is all digits or begins
          * with `0x` or `0X` must be an IPv4 address in dotted-decimal form,
          * four labels from 0 to 255 with no leading zero; or an IPv6 address
-         * in brackets, in its canonical RFC 5952
+         * in brackets, that is not IPv4-mapped, in its canonical RFC 5952
          * form, compared without regard to case, with no zone. Either may be
          * followed by `:` and a port from 1 to 65535 in decimal digits with no
-         * leading zero. Nothing else is accepted, `%` and `,` included. The
-         * host must also name an HTTPS origin as an enclave's host does.
+         * leading zero, other than the default 443. Nothing else is
+         * accepted, `%` and `,` included. The host must also name an HTTPS
+         * origin as an enclave's host does.
          */
         fun isRouterHost(host: String?): Boolean {
             if (host.isNullOrEmpty() || !isStrictRouterHost(host)) {
@@ -340,8 +341,30 @@ internal class RouterDiscovery(
             val parsed = "https://[$literal]/".toHttpUrlOrNull() ?: return false
             // A host that the parser reads as an IPv4 address was not
             // written as an IPv6 address.
-            return parsed.host.contains(':') && parsed.host.equals(literal, ignoreCase = true)
+            if (!parsed.host.contains(':') || isIpv4Mapped(parsed.host)) {
+                return false
+            }
+            return parsed.host.equals(literal, ignoreCase = true)
         }
+
+        /**
+         * Whether [canonical], an IPv6 address in the form that the URL
+         * parser writes, RFC 5952's, is IPv4-mapped, in `::ffff:0:0/96`. URL
+         * parsers write such an address in different forms, so it would give
+         * a router more than one spelling. In RFC 5952's form, such an
+         * address is `::ffff:` and then either two groups or a dotted IPv4
+         * address.
+         */
+        private fun isIpv4Mapped(canonical: String): Boolean {
+            val lower = canonical.lowercase()
+            if (!lower.startsWith(IPV4_MAPPED_PREFIX)) {
+                return false
+            }
+            val rest = lower.substring(IPV4_MAPPED_PREFIX.length)
+            return rest.contains('.') || rest.count { it == ':' } == 1
+        }
+
+        private const val IPV4_MAPPED_PREFIX = "::ffff:"
 
         /** Whether [labels] are the four octets of an IPv4 address, each from 0 to 255 with no leading zero. */
         private fun isDottedDecimal(labels: List<String>): Boolean =
@@ -351,9 +374,13 @@ internal class RouterDiscovery(
 
         private fun isDigits(text: String): Boolean = text.isNotEmpty() && text.all { it in '0'..'9' }
 
-        /** Whether [text] is a port from 1 to 65535 in decimal digits with no leading zero. */
+        /**
+         * Whether [text] is a port from 1 to 65535 in decimal digits with no
+         * leading zero, other than 443, the default, which a router host
+         * leaves out so that it has one spelling.
+         */
         private fun isPort(text: String): Boolean {
-            if (text.isEmpty() || text.length > 5 || text[0] == '0' || !text.all { it in '0'..'9' }) {
+            if (text.isEmpty() || text.length > 5 || text[0] == '0' || text == "443" || !text.all { it in '0'..'9' }) {
                 return false
             }
             return text.toInt() <= MAX_PORT
