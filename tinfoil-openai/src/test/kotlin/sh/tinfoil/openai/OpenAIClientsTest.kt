@@ -110,9 +110,9 @@ class OpenAIClientsTest {
         configure?.let { openAI(it) }
     }.also { closeables += it }
 
-    /** What the drop-in client makes its router client with: the test enclave, when the list names none that verifies. */
-    private fun dropInConnection(listUrl: okhttp3.HttpUrl = elsewhere.url("/routers")): suspend () -> RouterHttpClient =
-        { enclave.routerConnections(listUrl).router() }
+    /** What the drop-in client makes its router client with: the test enclave, when discovery proposes none that verifies. */
+    private fun dropInConnection(endpoint: okhttp3.HttpUrl = elsewhere.url("/")): suspend () -> RouterHttpClient =
+        { enclave.routerConnections(endpoint).router() }
 
     private suspend fun routerClient(
         userCacheSecret: String? = null,
@@ -274,8 +274,8 @@ class OpenAIClientsTest {
 
     @Test
     fun theDropInClientDiscoversARouterAndSendsOnlyToIt() = test {
-        // The router serves its own attestation document, as a router that
-        // is found on the list does.
+        // The router endpoint proposes the router with its document; the
+        // router serves its own documents for later verifications.
         val served = CopyOnWriteArrayList<RecordedRequest>()
         enclave.server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse =
@@ -286,7 +286,7 @@ class OpenAIClientsTest {
                     if (request.path == "/v1/models") json("""{"object":"list","data":[]}""") else completion("from the router")
                 }
         }
-        elsewhere.enqueue(MockResponse().setBody("""["${enclave.host}"]"""))
+        elsewhere.enqueue(MockResponse().setBody("document").setHeader("Tinfoil-Router-Host", enclave.host))
 
         val client = Client.create(KEY, dropInConnection()) {
             openAI { maxRetries(0) }
@@ -294,8 +294,8 @@ class OpenAIClientsTest {
         closeables += client
 
         assertEquals("https://${enclave.host}/v1/", client.baseUrl.toString())
-        assertEquals("/routers", elsewhere.takeRequest().path)
-        assertNull(elsewhere.takeRequest(10, TimeUnit.MILLISECONDS), "only the list is fetched from its server")
+        assertTrue(Regex("/router-attestation\\?nonce=[0-9a-f]{64}").matches(elsewhere.takeRequest().path!!))
+        assertNull(elsewhere.takeRequest(10, TimeUnit.MILLISECONDS), "only one candidate is fetched from the endpoint")
 
         val answer = client.openAI.chat().completions().create(params())
         assertEquals("from the router", answer.choices().single().message().content().get())

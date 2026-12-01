@@ -314,6 +314,28 @@ public final class sh/tinfoil/ReplicaVerification {
 	public fun toString ()Ljava/lang/String;
 }
 
+public final class sh/tinfoil/RouterAttestation {
+	public fun <init> (Ljava/lang/String;[B)V
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getDocument ()[B
+	public final fun getHost ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class sh/tinfoil/RouterAttestationFetcher {
+	public abstract fun fetchRouterAttestation ([BLjava/util/List;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+}
+
+public final class sh/tinfoil/RouterAttestationRelay : sh/tinfoil/RouterAttestationFetcher {
+	public fun <init> (Ljava/lang/String;)V
+	public fun equals (Ljava/lang/Object;)Z
+	public fun fetchRouterAttestation ([BLjava/util/List;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+	public final fun getUrl ()Lokhttp3/HttpUrl;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
 public final class sh/tinfoil/RouterHttpClient : sh/tinfoil/AttestedHttpClient {
 	public static final field Companion Lsh/tinfoil/RouterHttpClient$Companion;
 	public synthetic fun <init> (Lsh/tinfoil/internal/EnclaveConnection;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
@@ -335,29 +357,16 @@ public final class sh/tinfoil/RouterHttpClient$Companion {
 	public static synthetic fun create$default (Lsh/tinfoil/RouterHttpClient$Companion;Lkotlin/jvm/functions/Function1;Lkotlin/coroutines/Continuation;ILjava/lang/Object;)Ljava/lang/Object;
 }
 
-public abstract interface class sh/tinfoil/RouterListFetcher {
-	public abstract fun fetchRouterList (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
-}
-
-public final class sh/tinfoil/RouterListRelay : sh/tinfoil/RouterListFetcher {
-	public fun <init> (Ljava/lang/String;)V
-	public fun equals (Ljava/lang/Object;)Z
-	public fun fetchRouterList (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
-	public final fun getUrl ()Lokhttp3/HttpUrl;
-	public fun hashCode ()I
-	public fun toString ()Ljava/lang/String;
-}
-
 public final class sh/tinfoil/RouterOptions {
 	public final fun getFetchAttestation ()Lsh/tinfoil/AttestationFetcher;
-	public final fun getFetchRouterList ()Lsh/tinfoil/RouterListFetcher;
+	public final fun getFetchRouterAttestation ()Lsh/tinfoil/RouterAttestationFetcher;
 	public final fun getOnVerificationAttempt ()Lkotlin/jvm/functions/Function2;
 	public final fun getPolicy ()Lsh/tinfoil/Policy;
 	public final fun getTransport ()Lsh/tinfoil/Transport;
 	public final fun getUserCacheSecret ()Ljava/lang/String;
 	public final fun getVerificationCheck ()Lsh/tinfoil/VerificationCheck;
 	public final fun setFetchAttestation (Lsh/tinfoil/AttestationFetcher;)V
-	public final fun setFetchRouterList (Lsh/tinfoil/RouterListFetcher;)V
+	public final fun setFetchRouterAttestation (Lsh/tinfoil/RouterAttestationFetcher;)V
 	public final fun setOnVerificationAttempt (Lkotlin/jvm/functions/Function2;)V
 	public final fun setPolicy (Lsh/tinfoil/Policy;)V
 	public final fun setTransport (Lsh/tinfoil/Transport;)V

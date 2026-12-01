@@ -11,10 +11,13 @@ import sh.tinfoil.internal.Background
 import sh.tinfoil.internal.Internals
 import sh.tinfoil.internal.RouteSettings
 import sh.tinfoil.internal.RouterDiscovery
+import sh.tinfoil.internal.RouterSource
 import sh.tinfoil.internal.requireNotEmpty
 import sh.tinfoil.internal.transport.AttestedCall
 import sh.tinfoil.internal.transport.Urls
 import sh.tinfoil.internal.transport.UserCacheSecret
+import sh.tinfoil.internal.verification.AttestationVerifier
+import sh.tinfoil.internal.verification.DocumentFetcher
 import sh.tinfoil.internal.verification.VerifierInputs
 import java.io.IOException
 import kotlin.coroutines.coroutineContext
@@ -44,7 +47,7 @@ public class RouterHttpClient private constructor(
 ) : AttestedHttpClient {
     /**
      * The router that the client chose and verifies: its host, with a port
-     * when the router list gave one.
+     * when discovery was given one.
      */
     public val enclave: String get() = connection.enclave
 
@@ -209,36 +212,40 @@ public class RouterHttpClient private constructor(
          * Creates a client for one of Tinfoil's routers, verified before
          * this returns.
          *
-         * The router is the first that verifies and holds its attested TLS
-         * key in a shuffled copy of Tinfoil's router list, or of the list
-         * that [fetchRouterList][RouterOptions.fetchRouterList] obtains. The
-         * list is only a proposal, and
-         * is not trusted. Each router on it is verified against Tinfoil's
-         * router by name, exactly as an enclave that the caller names would
+         * The router is the first candidate that verifies and holds its
+         * attested TLS key. Each candidate comes from Tinfoil's endpoint,
+         * `https://atc.tinfoil.sh/router-attestation`, or from
+         * [fetchRouterAttestation][RouterOptions.fetchRouterAttestation],
+         * together with its attestation document for a fresh nonce. A
+         * candidate is only a proposal, and is not trusted. Its document is
+         * verified against that nonce and against Tinfoil's router by name,
+         * exactly as the document of an enclave that the caller names would
          * be. A host could pass that by handing on a genuine router's
          * attestation document, so it must also present the TLS key that
          * the document endorses, on a connection that is opened to check
          * that and carries no request. The client's later connections to
          * the router are pinned to that key in both transport modes. So
-         * whatever the list says, no request, header or body is written
-         * directly to a host that does not hold a verified router's TLS
-         * key; a forged list can only cost time, or decide which genuine
-         * router is chosen. Through a [proxy][Transport.Ehbp.proxyUrl], the
-         * proxy opens the connection to the chosen host, and the list's
-         * source is trusted not to name an impostor; see
-         * [RouterListFetcher].
+         * whatever the router source says, no request, header or body is
+         * written directly to a host that does not hold a verified router's
+         * TLS key; a forged source can only cost time, or decide which
+         * genuine router is chosen. Through a
+         * [proxy][Transport.Ehbp.proxyUrl], the proxy opens the connection
+         * to the chosen host, and the router source is trusted not to name
+         * an impostor; see [RouterAttestationFetcher].
          *
-         * Routers are tried in that order, one at a time and
-         * once each, for at most 30 seconds in all, the fetch of the list
-         * included. A router that cannot be reached, does not verify, does
-         * not present its attested key or is rejected by
-         * the [verification check][RouterOptions.verificationCheck] is
-         * passed over. If no router is chosen,
-         * because the list could not be fetched or is empty, none passed
-         * or the time ran out, the client uses `inference.tinfoil.sh`,
-         * which is verified in the same way, with one more attempt if the
-         * first fails; if that fails too, this fails with its error. Its
-         * connections are pinned to its attested key like any router's.
+         * Candidates are tried one at a time, for at most 30 seconds in
+         * all, every fetch included. A candidate whose document does not
+         * verify, that cannot be reached, that does not present its
+         * attested key or that the
+         * [verification check][RouterOptions.verificationCheck] rejects is
+         * excluded from the next fetch, and never tried again. If no
+         * router is chosen, because a fetch failed, as when no router is
+         * left to propose, or the time ran out, the client uses
+         * `inference.tinfoil.sh`, which is verified through
+         * [fetchAttestation][RouterOptions.fetchAttestation], or directly,
+         * with one more attempt if the first fails; if that fails too, this
+         * fails with its error. Its connections are pinned to its attested
+         * key like any router's.
          *
          * Discovery always runs, whatever the transport and the fetchers.
          * The caller's cancellation ends it, and does not fall back.
@@ -265,11 +272,11 @@ public class RouterHttpClient private constructor(
          * @param options Sets the options; see [RouterOptions]. Without it,
          *   every option has its default.
          * @throws ConfigurationException if an option is invalid.
-         * @throws NetworkException if no router on the list was chosen and
-         *   the attestation document of `inference.tinfoil.sh` cannot be
+         * @throws NetworkException if no candidate was chosen and the
+         *   attestation document of `inference.tinfoil.sh` cannot be
          *   fetched.
-         * @throws AttestationException if no router on the list was chosen
-         *   and `inference.tinfoil.sh` is not to be trusted.
+         * @throws AttestationException if no candidate was chosen and
+         *   `inference.tinfoil.sh` is not to be trusted.
          */
         @Throws(IOException::class, CancellationException::class)
         public suspend fun create(options: RouterOptions.() -> Unit = {}): RouterHttpClient =
@@ -308,7 +315,7 @@ public class RouterHttpClient private constructor(
 
             // Discovery always runs, whatever the transport and the fetchers.
             val discovered = try {
-                discover(open, settings.fetchRouterList, internals)
+                discover(open, settings.fetchRouterAttestation, verifier, internals)
             } catch (e: Throwable) {
                 fallback.close()
                 throw e
@@ -334,20 +341,23 @@ public class RouterHttpClient private constructor(
 
         private suspend fun discover(
             open: (String) -> EnclaveConnection,
-            option: RouterListFetcher?,
+            option: RouterAttestationFetcher?,
+            verifier: AttestationVerifier,
             internals: Internals,
         ): EnclaveConnection? {
-            // A fetched list is fetched as attestation documents are: over
+            // A candidate is fetched as an attestation document is: over
             // HTTPS, or HTTP to a relay on this machine, within a time and a
             // size, on connections of its own.
-            val fetcher = lazy { RouterDiscovery.listFetcher(internals.http) }
-            val list: suspend () -> List<String> = when (option) {
-                null -> { -> RouterDiscovery.parse(fetcher.value.fetch(internals.discovery.listUrl)) }
-                is RouterListRelay -> { -> RouterDiscovery.parse(fetcher.value.fetch(option.listUrl, allowLoopbackHttp = true)) }
-                else -> option::fetchRouterList
+            val fetcher = lazy { DocumentFetcher(internals.http) }
+            val source: RouterSource = when (option) {
+                null -> { nonce, exclude -> RouterDiscovery.fetch(fetcher.value, internals.discovery.endpoint, nonce, exclude) }
+                is RouterAttestationRelay -> { nonce, exclude ->
+                    RouterDiscovery.fetch(fetcher.value, option.url, nonce, exclude, allowLoopbackHttp = true)
+                }
+                else -> option::fetchRouterAttestation
             }
             try {
-                return RouterDiscovery(internals.discovery, list).discover(open)
+                return RouterDiscovery(internals.discovery, verifier::newNonce, source).discover(open)
             } finally {
                 if (fetcher.isInitialized()) {
                     fetcher.value.close()

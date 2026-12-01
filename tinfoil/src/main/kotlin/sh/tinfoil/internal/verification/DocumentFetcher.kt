@@ -4,6 +4,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.ConnectionPool
 import okhttp3.ConnectionSpec
+import okhttp3.Headers
 import okhttp3.CookieJar
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
@@ -24,7 +25,7 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 /**
- * Fetches attestation documents, router lists and catalogs. A document
+ * Fetches attestation documents, router attestations and catalogs. A document
  * proves itself, so the fetch trusts nothing that it reads; its limits keep a
  * hostile server from costing more than a bounded wait and a bounded amount
  * of memory: HTTPS only, every redirect included, except for a relay on this
@@ -66,7 +67,16 @@ internal class DocumentFetcher(
      * connections, run on background threads.
      */
     @Throws(TinfoilException::class)
-    suspend fun fetch(url: HttpUrl, allowLoopbackHttp: Boolean = false): ByteArray {
+    suspend fun fetch(url: HttpUrl, allowLoopbackHttp: Boolean = false): ByteArray =
+        fetchWithHeaders(url, allowLoopbackHttp).body
+
+    /**
+     * The body of a GET of [url], as [fetch] returns it, together with the
+     * headers of the response that it came from, the last of any
+     * redirects.
+     */
+    @Throws(TinfoilException::class)
+    suspend fun fetchWithHeaders(url: HttpUrl, allowLoopbackHttp: Boolean = false): Fetched {
         val local = Urls.isLoopback(url)
         if (!url.isHttps && !(allowLoopbackHttp && local)) {
             throw ConfigurationException("attestation must be fetched over HTTPS")
@@ -94,7 +104,10 @@ internal class DocumentFetcher(
         client.dispatcher.executorService.shutdown()
     }
 
-    private suspend fun follow(client: OkHttpClient, start: HttpUrl): ByteArray {
+    /** A response's body, and its headers. */
+    class Fetched(val body: ByteArray, val headers: Headers)
+
+    private suspend fun follow(client: OkHttpClient, start: HttpUrl): Fetched {
         var url = start
         var redirects = 0
         while (true) {
@@ -111,7 +124,7 @@ internal class DocumentFetcher(
                 throw NetworkException("GET ${describe(url)}: ${e.message ?: e.javaClass.simpleName}", cause = e)
             }
             when (step) {
-                is Step.Body -> return step.bytes
+                is Step.Body -> return Fetched(step.bytes, step.headers)
                 is Step.Redirect -> {
                     if (redirects >= MAX_REDIRECTS) {
                         throw NetworkException("GET ${describe(start)} stopped after $MAX_REDIRECTS redirects")
@@ -143,7 +156,7 @@ internal class DocumentFetcher(
         // from one that is too large.
         while (body.size <= maxBodyBytes) {
             if (source.read(body, minOf(READ_SIZE, maxBodyBytes + 1 - body.size)) == -1L) {
-                return Step.Body(body.readByteArray())
+                return Step.Body(body.readByteArray(), response.headers)
             }
         }
         throw NetworkException("GET ${describe(url)}: the response exceeds $maxBodyBytes bytes")
@@ -153,7 +166,7 @@ internal class DocumentFetcher(
     private fun describe(url: HttpUrl): String = "${url.scheme}://${url.host}:${url.port}${url.encodedPath}"
 
     private sealed interface Step {
-        class Body(val bytes: ByteArray) : Step
+        class Body(val bytes: ByteArray, val headers: Headers) : Step
 
         class Redirect(val target: HttpUrl) : Step
     }

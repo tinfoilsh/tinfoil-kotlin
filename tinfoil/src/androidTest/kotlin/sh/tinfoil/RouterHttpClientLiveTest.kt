@@ -94,6 +94,24 @@ class RouterHttpClientLiveTest {
     }
 
     @Test
+    fun theRouterThatTinfoilsEndpointProposesIsVerifiedAgainstTheNonceThatWasSent() = live {
+        val proposed = CopyOnWriteArrayList<String>()
+        val relay = RouterAttestationRelay("https://atc.tinfoil.sh")
+
+        RouterHttpClient.create {
+            fetchRouterAttestation = RouterAttestationFetcher { nonce, exclude ->
+                relay.fetchRouterAttestation(nonce, exclude).also { proposed += it.host }
+            }
+        }.use { client ->
+            Log.i(TAG, "the endpoint proposed $proposed")
+            assertEquals(client.enclave, proposed.last(), "the client uses the router that was proposed")
+            assertEquals(router, client.lastVerificationAttempt()?.report?.verifiedFacts?.configRepo)
+            val models = Request.Builder().url(client.baseUrl.resolve("v1/models")!!).build()
+            client.execute(models).use { assertEquals(200, it.code) }
+        }
+    }
+
+    @Test
     fun aCheckThatRejectsEveryRouterFailsTheCreationAfterTheFallback() = live {
         val rejected = CopyOnWriteArrayList<String>()
 

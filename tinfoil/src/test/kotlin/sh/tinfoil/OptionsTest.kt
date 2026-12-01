@@ -35,8 +35,8 @@ class OptionsTest {
     private val gateway = TestGateway()
     private val closeables = CopyOnWriteArrayList<AutoCloseable>()
 
-    /** Where a router list would be fetched from, if one were. */
-    private val listServer: MockWebServer = httpsServer(enclave.authority.issue()).also { server ->
+    /** Where a candidate router would be fetched from, if one were. */
+    private val endpointServer: MockWebServer = httpsServer(enclave.authority.issue()).also { server ->
         closeables += AutoCloseable { server.shutdown() }
     }
 
@@ -56,7 +56,7 @@ class OptionsTest {
         http = HttpSettings(trust = enclave.authority.trust),
         clock = enclave.clock,
         retryDelay = 1.milliseconds,
-        discovery = RouterDiscovery.Settings(listUrl = listServer.url("/routers"), fallback = enclave.host),
+        discovery = RouterDiscovery.Settings(endpoint = endpointServer.url("/"), fallback = enclave.host),
         newVerifier = standInVerifiers(enclave.verifier, enclave.verifierRequests),
     )
 
@@ -77,7 +77,7 @@ class OptionsTest {
         assertEquals(0, enclave.fetches, "attestation fetches")
         assertEquals(0, enclave.verifier.verifications.get(), "verifications")
         assertEquals(0, enclave.verifier.pinChecks.get(), "checks of a pin")
-        assertEquals(0, enclave.server.requestCount + listServer.requestCount, "requests")
+        assertEquals(0, enclave.server.requestCount + endpointServer.requestCount, "requests")
         assertEquals(0, gateway.server.requestCount, "requests to the gateway")
         assertEquals(0, gateway.verifier.verifications.get(), "verifications of replicas")
     }
@@ -157,7 +157,7 @@ class OptionsTest {
         for (settings in listOf(enclaveSettings { }, routerSettings { })) {
             assertEquals(Transport.Tls, settings.transport)
             assertNull(settings.fetchAttestation)
-            assertNull(settings.fetchRouterList)
+            assertNull(settings.fetchRouterAttestation)
             assertEquals(Policy(), settings.policy)
             assertNull(settings.userCacheSecret)
             assertNull(settings.verificationCheck)

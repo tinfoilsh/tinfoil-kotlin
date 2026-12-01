@@ -52,7 +52,7 @@ class DocumentationExamplesTest {
         val client = RouterHttpClient.create {
             transport = Transport.Ehbp(proxyUrl = "https://app.example/tinfoil/proxy")
             fetchAttestation = AttestationRelay("https://app.example/tinfoil")
-            fetchRouterList = RouterListRelay("https://app.example/tinfoil")
+            fetchRouterAttestation = RouterAttestationRelay("https://app.example/tinfoil")
         }
         return client
     }

@@ -7,7 +7,7 @@ import sh.tinfoil.Catalog
 import sh.tinfoil.ExperimentalTinfoilApi
 import sh.tinfoil.ModelPin
 import sh.tinfoil.Policy
-import sh.tinfoil.RouterListFetcher
+import sh.tinfoil.RouterAttestationFetcher
 import sh.tinfoil.Transport
 import sh.tinfoil.VerificationCheck
 
@@ -21,7 +21,7 @@ import sh.tinfoil.VerificationCheck
 internal class RouteSettings(
     val transport: Transport = Transport.Tls,
     val fetchAttestation: AttestationFetcher? = null,
-    val fetchRouterList: RouterListFetcher? = null,
+    val fetchRouterAttestation: RouterAttestationFetcher? = null,
     val policy: Policy = Policy(),
     val userCacheSecret: String? = null,
     val verificationCheck: VerificationCheck? = null,

@@ -132,13 +132,13 @@ public class RouterOptions internal constructor() {
      * [proxyUrl][Transport.Ehbp.proxyUrl], which forwards each request to
      * the router that the request's `X-Tinfoil-Enclave-Url` header names.
      * Discovery runs as without one, and the router that it chooses is
-     * verified through [fetchAttestation], or directly, and not through the
-     * proxy. The proxy opens the connection to the host that the header
-     * names, and this SDK cannot hold that connection to the attested key:
-     * the source of the router list is then trusted not to name a host that
-     * would relay another router's attestation, since such a host would
-     * receive every header, the API key included, though not the sealed
-     * bodies. See [RouterListFetcher].
+     * verified again through [fetchAttestation], or directly, and not
+     * through the proxy. The proxy opens the connection to the host that the
+     * header names, and this SDK cannot hold that connection to the attested
+     * key: the router source is then trusted not to pair a host with another
+     * router's attestation document, since such a host would receive every
+     * header, the API key included, though not the sealed bodies. See
+     * [RouterAttestationFetcher].
      */
     public var transport: Transport = Transport.Tls
 
@@ -147,21 +147,25 @@ public class RouterOptions internal constructor() {
      * fetches them directly from each router; an [AttestationRelay]
      * fetches them through a relay, such as one on the application's own
      * origin; and a function of the caller's can obtain them any other way.
-     * It is used for each router that discovery tries, for the fallback,
-     * and whenever the chosen router is verified again. A document is
-     * verified however it was obtained; see [AttestationFetcher].
+     * It is used for the fallback, and whenever the chosen router is
+     * verified again. The documents of the candidates that discovery tries
+     * come from [fetchRouterAttestation] instead. A document is verified
+     * however it was obtained; see [AttestationFetcher].
      */
     public var fetchAttestation: AttestationFetcher? = null
 
     /**
-     * How the client obtains its list of candidate routers: null, the
-     * default, fetches Tinfoil's list from `https://atc.tinfoil.sh/routers`;
-     * a [RouterListRelay] fetches it through a relay; and a function of the
-     * caller's can obtain it any other way. Discovery runs on the list as on
-     * Tinfoil's; see [RouterListFetcher] for what the list's source is
-     * trusted with.
+     * How the client obtains each candidate router together with its
+     * attestation document: null, the default, fetches them from
+     * `https://atc.tinfoil.sh/router-attestation`; a [RouterAttestationRelay]
+     * fetches them through a relay, such as one on the application's own
+     * origin; and a function of the caller's can obtain them any other way.
+     * Discovery runs on its candidates as on Tinfoil's: it verifies each
+     * one, excludes the ones that fail from the next fetch, and falls back
+     * to `inference.tinfoil.sh` when a fetch fails. See
+     * [RouterAttestationFetcher] for what the router source is trusted with.
      */
-    public var fetchRouterList: RouterListFetcher? = null
+    public var fetchRouterAttestation: RouterAttestationFetcher? = null
 
     /**
      * The checks that apply on top of the router's fixed trust, its
@@ -191,7 +195,8 @@ public class RouterOptions internal constructor() {
      * Called with the verified facts of each verification that passes
      * [policy], before the router's keys are used: for each router that is
      * tried in `create`, and whenever the client verifies again. It throws
-     * to reject the router; in `create`, the next router is then tried. It
+     * to reject the router; in `create`, that router is then excluded, and
+     * another candidate is obtained. It
      * is not called for a verification that fails. It must not call back
      * into the client.
      */
@@ -218,7 +223,7 @@ public class RouterOptions internal constructor() {
     /** The options as they are now, copied. */
     @JvmSynthetic
     internal fun snapshot(): RouteSettings = RouteSettings(
-        transport, fetchAttestation, fetchRouterList, policy, userCacheSecret, verificationCheck, onVerificationAttempt,
+        transport, fetchAttestation, fetchRouterAttestation, policy, userCacheSecret, verificationCheck, onVerificationAttempt,
     )
 }
 
