@@ -86,6 +86,14 @@ it. Never write it into a file:
   -Pandroid.testInstrumentationRunnerArguments.tinfoilApiKey="$TINFOIL_API_KEY"
 ```
 
+CI runs the instrumented tests of each module on an emulator, in the job
+`instrumented` of `.github/workflows/test.yml`, with
+`tinfoilIntegration=true`. It passes an API key only when the repository has
+the secret `TINFOIL_API_KEY`, so the tests that complete a chat are skipped
+without that secret, and in every pull request from a fork. The job uploads
+the HTML report and the JUnit XML of a failed run, and nothing else: the test
+runner's own log records the instrumentation arguments, the key among them.
+
 ### Conformance tests
 
 `ConformanceVectorTest` runs the full-verify vectors of the
@@ -124,6 +132,10 @@ The build packages the full-verify vectors into the test APK, and fails when
 a JSON file in the vectors directory does not parse or when their number is
 not the pinned one. The tests reach no network, and log each vector's outcome
 under the tag `TinfoilConformance`.
+
+CI runs them in the job `conformance` of `.github/workflows/test.yml`, which
+builds that library from the pinned tag, as above, and caches it under a key
+that names the build tags. No other job reads that cache.
 
 **A verifier library built with `tinfoil_conformance` must never ship**: its
 test-only entry points replace the trust anchors and the clock. The build

@@ -44,16 +44,9 @@ jobs:
         run: ./gradlew --console=plain assembleRelease testDebugUnitTest
 
       # The tests that reach the verifier library are instrumented tests, which
-      # need an emulator; they are run locally for now
-      # (./gradlew connectedDebugAndroidTest).
-      #
-      # So are the conformance tests, which also need a verifier library built
-      # with MOBILE_BUILD_TAGS=tinfoil_conformance, which no release publishes,
-      # from the pinned release's tag, and the vectors of
-      # tinfoilsh/tinfoil-conformance at the commit in
-      # tinfoil-conformance.properties. With an emulator, they belong in a job
-      # of their own, with TINFOIL_CONFORMANCE=1: that build refuses to
-      # package the library, so it cannot share this job.
+      # need an emulator: the job instrumented runs them, and the job
+      # conformance runs the conformance tests, each at the same time as this
+      # one.
 
   lint:
     name: lint
@@ -81,3 +74,246 @@ jobs:
       # the job test.
       - name: Lint and check the public API
         run: ./gradlew --console=plain lintRelease apiCheck
+
+  # The instrumented tests, which reach the verifier library, on an emulator:
+  # one job and one emulator for each module, at the same time, because the
+  # test APK of tinfoil-openai, which contains the OpenAI SDK, is slow to
+  # build. They are in this workflow, and not in one of their own, so that
+  # they share its triggers and its concurrency group, and a pull request has
+  # one workflow to wait for.
+  instrumented:
+    name: instrumented (${{ matrix.module }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [tinfoil, tinfoil-openai]
+    env:
+      MODULE: ${{ matrix.module }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      # The emulator needs hardware acceleration, and the runner's user may
+      # not open /dev/kvm otherwise.
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Set up Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          # Pull requests read the cache and never write it.
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+
+      # Before the emulator starts, so that the build does not share the
+      # runner's processors with it.
+      - name: Build the test APK
+        run: ./gradlew --console=plain ":$MODULE:assembleDebugAndroidTest"
+
+      # tinfoilIntegration=true also runs the tests that verify Tinfoil's
+      # production enclaves through the bundled verifier library; they need
+      # no credential. The tests that complete a chat need an API key, and
+      # are skipped without one: the argument tinfoilApiKey is passed only
+      # when the repository has the secret TINFOIL_API_KEY, which a pull
+      # request from a fork never receives. The key reaches the command line
+      # from the environment and is never part of this file's text. Do not
+      # add --info, --debug or a build scan here: they may print the
+      # arguments.
+      - name: Run the instrumented tests
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        env:
+          TINFOIL_API_KEY: ${{ secrets.TINFOIL_API_KEY }}
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          script: ./gradlew --console=plain ":$MODULE:connectedDebugAndroidTest" -Pandroid.testInstrumentationRunnerArguments.tinfoilIntegration=true ${TINFOIL_API_KEY:+"-Pandroid.testInstrumentationRunnerArguments.tinfoilApiKey=$TINFOIL_API_KEY"}
+
+      # Only the HTML report and the JUnit XML are kept. The test runner's
+      # own log (utp.0.log) and its result files record the instrumentation
+      # arguments, the API key among them, and a device log may hold
+      # anything, so none of them is ever uploaded. Nothing is uploaded at
+      # all if the key turns up in what was collected.
+      - name: Collect the test reports
+        if: failure()
+        env:
+          TINFOIL_API_KEY: ${{ secrets.TINFOIL_API_KEY }}
+        run: |
+          reports="$RUNNER_TEMP/instrumented-reports"
+          mkdir -p "$reports/xml"
+          if [[ -d "$MODULE/build/reports/androidTests/connected" ]]; then
+            cp -R "$MODULE/build/reports/androidTests/connected" "$reports/html"
+          fi
+          if [[ -d "$MODULE/build/outputs/androidTest-results/connected" ]]; then
+            find "$MODULE/build/outputs/androidTest-results/connected" -maxdepth 2 -type f -name 'TEST-*.xml' \
+              -exec cp {} "$reports/xml/" \;
+          fi
+          if [[ -n "$TINFOIL_API_KEY" ]] && grep -rqF -e "$TINFOIL_API_KEY" "$reports"; then
+            rm -rf "$reports"
+            echo '::error::The test reports contain the API key, so they are not uploaded'
+          fi
+
+      - name: Upload the test reports
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: instrumented-reports-${{ matrix.module }}
+          path: ${{ runner.temp }}/instrumented-reports
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # The conformance tests: the full-verify vectors of
+  # tinfoilsh/tinfoil-conformance, at the commit in
+  # tinfoil-conformance.properties, through a verifier library that is built
+  # here with MOBILE_BUILD_TAGS=tinfoil_conformance from the tag in
+  # tinfoil-go.properties, since no release publishes that library. The build
+  # under TINFOIL_CONFORMANCE=1 refuses to package the SDK, so these tests
+  # cannot share a job, or an emulator, with the others. They reach no
+  # network and take no secret.
+  conformance:
+    name: conformance
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TINFOIL_CONFORMANCE: '1'
+      # Both are resolved against the root of this repository's checkout.
+      TINFOIL_GO_AAR: ../conformance-aar/TinfoilGo.aar
+      TINFOIL_CONFORMANCE_VECTORS: ../tinfoil-conformance/vectors
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          path: tinfoil-kt
+
+      # Each pin is checked against a strict pattern here, and reaches the
+      # later steps as a step output, never as text of a script.
+      - name: Read the pins
+        id: pins
+        working-directory: tinfoil-kt
+        run: |
+          tag="$(sed -n 's/^version=//p' tinfoil-go.properties)"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo '::error::tinfoil-go.properties names no tinfoil-go release version'
+            exit 1
+          fi
+          commit="$(sed -n 's/^commit=//p' tinfoil-conformance.properties)"
+          if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::tinfoil-conformance.properties names no commit, as 40 lowercase hex digits'
+            exit 1
+          fi
+          echo "tinfoil-go-tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "conformance-commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Set up Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # The conformance verifier library has test-only entry points that
+      # replace the trust anchors and the clock, and must never ship. Its
+      # cache key names the build tags beside the release tag, and this is
+      # the only job that reads or writes this cache: the other jobs take
+      # the verifier library from the pinned release alone, checked against
+      # its SHA-256, and never from a cache. Keep it that way. A cache that a
+      # pull request writes is readable by that pull request only.
+      - name: Restore the conformance verifier library
+        id: aar
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: conformance-aar/TinfoilGo.aar
+          key: tinfoil-go-aar-${{ runner.os }}-${{ steps.pins.outputs.tinfoil-go-tag }}-tags-tinfoil_conformance
+
+      - name: Checkout tinfoil-go
+        if: steps.aar.outputs.cache-hit != 'true'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: tinfoilsh/tinfoil-go
+          ref: ${{ steps.pins.outputs.tinfoil-go-tag }}
+          path: tinfoil-go
+          persist-credentials: false
+
+      - name: Set up Go
+        if: steps.aar.outputs.cache-hit != 'true'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: tinfoil-go/go.mod
+          # Only the built library is cached, under the key above.
+          cache: false
+
+      - name: Build the conformance verifier library
+        if: steps.aar.outputs.cache-hit != 'true'
+        working-directory: tinfoil-go
+        env:
+          MOBILE_BUILD_TAGS: tinfoil_conformance
+        run: |
+          ndk="$(tr -d '[:space:]' < scripts/android-ndk-version.txt)"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$ndk"
+          bash scripts/setup-mobile.sh
+          mkdir -p "$GITHUB_WORKSPACE/conformance-aar"
+          bash scripts/build-mobile-android.sh "$GITHUB_WORKSPACE/conformance-aar/TinfoilGo.aar"
+
+      - name: Checkout the conformance vectors
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: tinfoilsh/tinfoil-conformance
+          ref: ${{ steps.pins.outputs.conformance-commit }}
+          path: tinfoil-conformance
+          persist-credentials: false
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          # Pull requests read the cache and never write it.
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+
+      # Before the emulator starts, so that the build does not share the
+      # runner's processors with it. The build fails here if the library
+      # lacks the test-only entry points, or if the number of vectors is not
+      # the pinned one.
+      - name: Build the test APK
+        working-directory: tinfoil-kt
+        run: ./gradlew --console=plain :tinfoil:assembleDebugAndroidTest
+
+      - name: Run the conformance tests
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          working-directory: tinfoil-kt
+          script: ./gradlew --console=plain :tinfoil:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=sh.tinfoil.internal.verification.ConformanceVectorTest
+
+      # These tests take no secret, so the device logs, which have each
+      # vector's outcome under the tag TinfoilConformance, are kept too.
+      - name: Upload the test reports
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conformance-reports
+          path: |
+            tinfoil-kt/tinfoil/build/reports/androidTests/connected
+            tinfoil-kt/tinfoil/build/outputs/androidTest-results/connected
+          if-no-files-found: ignore
+          retention-days: 14
