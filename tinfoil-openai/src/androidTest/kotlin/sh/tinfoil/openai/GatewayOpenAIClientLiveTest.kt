@@ -38,7 +38,7 @@ import kotlin.time.Duration.Companion.seconds
  */
 @RunWith(AndroidJUnit4::class)
 class GatewayOpenAIClientLiveTest {
-    private val gateway = "inference-gateway.tinfoil.sh"
+    private val gateway = java.net.URI(GatewayHttpClient.DEFAULT_URL).host
 
     @Before
     fun requireOptIn() {

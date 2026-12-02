@@ -33,7 +33,7 @@ import kotlin.time.Duration.Companion.seconds
  */
 @RunWith(AndroidJUnit4::class)
 class GatewayLiveTest {
-    private val gateway = "inference-gateway.tinfoil.sh"
+    private val gateway = java.net.URI(GatewayHttpClient.DEFAULT_URL).host
 
     @Before
     fun requireOptIn() {
@@ -151,7 +151,7 @@ class GatewayLiveTest {
             }
         }
         // A pin to another repository than the one that serves the model.
-        GatewayHttpClient.create { modelPins = mapOf(model to ModelPin("tinfoilsh/confidential-model-router")) }.use { client ->
+        GatewayHttpClient.create { modelPins = mapOf(model to ModelPin("${entry.repo}-other")) }.use { client ->
             val error = assertFailsWith<AttestationException> { client.ensureVerified(model) }
             Log.i(TAG, "a pin to another repository: ${error.detail}")
             assertTrue(client.replicas().all { it.lastAttempt.error != null }, "every replica that was tried failed")
