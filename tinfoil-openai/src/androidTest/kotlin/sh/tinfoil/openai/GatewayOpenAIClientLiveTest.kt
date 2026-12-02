@@ -58,7 +58,8 @@ class GatewayOpenAIClientLiveTest {
     @Test
     fun theOpenAiSdkReachesAReplicaThroughTheGateway() = live {
         val (model, entry) = GatewayHttpClient.fetchCatalog(gateway).entries.entries.first()
-        val http = GatewayHttpClient.create { modelPins = mapOf(model to ModelPin(entry.repo)) }
+        // A model that the catalog names a project for is served without a pin.
+        val http = GatewayHttpClient.create { if (entry.project.isEmpty()) modelPins = mapOf(model to ModelPin(entry.repo)) }
         Client.create(http, NOT_A_KEY) { openAI { maxRetries(0) } }.use { client ->
             val params = ChatCompletionCreateParams.builder().model(model).addUserMessage("hello").maxCompletionTokens(8).build()
             val error = assertFailsWith<OpenAIServiceException> { client.openAI.chat().completions().create(params) }
@@ -74,7 +75,8 @@ class GatewayOpenAIClientLiveTest {
     fun aChatIsCompletedAndStreamedThroughTheGateway() = live {
         val key = apiKey()
         val (model, entry) = GatewayHttpClient.fetchCatalog(gateway).entries.entries.first()
-        val http = GatewayHttpClient.create { modelPins = mapOf(model to ModelPin(entry.repo)) }
+        // A model that the catalog names a project for is served without a pin.
+        val http = GatewayHttpClient.create { if (entry.project.isEmpty()) modelPins = mapOf(model to ModelPin(entry.repo)) }
         Client.create(http, key).use { client ->
             val params = ChatCompletionCreateParams.builder().model(model)
                 .addUserMessage("Reply with the single word: ready").maxCompletionTokens(64).build()
