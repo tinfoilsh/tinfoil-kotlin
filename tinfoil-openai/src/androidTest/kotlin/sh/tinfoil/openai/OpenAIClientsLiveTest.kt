@@ -64,7 +64,7 @@ class OpenAIClientsLiveTest {
     /** A chat model that the router lists. A test that needs one is skipped if the router lists none. */
     private suspend fun chatModel(async: OpenAIClientAsync): String {
         val model = async.models().list().await().data()
-            .firstOrNull { it._additionalProperties()["type"]?.asString()?.orElse(null) == "chat" }?.id()
+            .firstOrNull { it._allProperties()["type"]?.asString()?.orElse(null) == "chat" }?.id()
         assumeTrue("the router lists no chat model", model != null)
         return model!!
     }
