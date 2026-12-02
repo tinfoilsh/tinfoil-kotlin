@@ -214,7 +214,7 @@ class GatewayOpenAIClientTest {
 
     @Test
     fun optionsAreCheckedBeforeAnyIoAndACatalogThatCannotBeFetchedFailsTheCreation() = test {
-        assertFailsWith<ConfigurationException> { client(modelPins = emptyMap()) }
+        assertFailsWith<ConfigurationException> { client(modelPins = mapOf("a-model" to ModelPin("acme/a-model"))) }
         assertFailsWith<ConfigurationException> { client(baseUrl = "http://${gateway.host}/v1/") }
         assertFailsWith<ConfigurationException> { client(baseUrl = "") }
         assertEquals(0, gateway.server.requestCount)

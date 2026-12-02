@@ -61,16 +61,15 @@ import kotlin.coroutines.coroutineContext
 
 /**
  * Which models a gateway client serves, which are the models that it has
- * pins for and no others, and what the replicas of each are verified
- * against.
+ * pins for and those that the catalog names a trusted project for, and what
+ * the replicas of each are verified against.
  *
- * The constructor checks the pins, and throws a [ConfigurationException] if
- * there are none, or for any that no verification could succeed with. It
- * performs no I/O.
+ * The constructor checks the pins, and throws a [ConfigurationException]
+ * for any that no verification could succeed with. It performs no I/O.
  */
 internal class GatewayPolicy(
     pins: Map<String, ModelPin>,
-    /** The policy for the pins that have none of their own. */
+    /** The policy for the models without a pin, and for the pins that have none of their own. */
     policy: Policy,
     /** What builds a verifier from a config trust and a policy. */
     newVerifier: (VerifierOptions.ConfigTrust?, VerifierOptions.Policy) -> AttestationVerifier,
@@ -79,10 +78,10 @@ internal class GatewayPolicy(
 
     private val pins: Map<String, Pinned>
 
+    /** The trust policy for the models without a pin. */
+    private val verifier: AttestationVerifier
+
     init {
-        if (pins.isEmpty()) {
-            throw ConfigurationException("a gateway client requires at least one model pin")
-        }
         // Built, and so checked, even if every pin has a policy of its own.
         val verifier = newVerifier(null, VerifierInputs.policy(policy))
         val checked = HashMap<String, Pinned>()
@@ -102,6 +101,7 @@ internal class GatewayPolicy(
             checked[model] = Pinned(pin.repo, verifier)
         }
         this.pins = checked
+        this.verifier = verifier
     }
 
     /** Where a model's replicas are, and what they are verified as. */
@@ -113,19 +113,30 @@ internal class GatewayPolicy(
      * The replicas of [model] in [catalog], and what they are to be verified
      * against.
      *
-     * The model is verified against its pin, and the catalog must name the
-     * pin's repository for it.
+     * A pinned model is verified against its pin, and the catalog must name
+     * the pin's repository for it. A model without a pin is verified against
+     * the trusted project that the catalog names for it, and that alone.
      *
      * @throws ConfigurationException if the client does not serve [model]:
-     *   it is not pinned, or the catalog has no usable entry for it.
+     *   it names no model, or the catalog has no usable entry for it.
      * @throws AttestationException if the catalog names another repository
      *   for the model than its pin does.
      */
     @Throws(TinfoilException::class)
     fun resolve(model: String, catalog: Catalog): Route {
-        val pin = served(model)
+        requireNamed(model)
         val entry = catalog[model]
-        if (entry == null || !GatewayCatalog.isTrusted(entry)) {
+        val pin = pins[model]
+        if (pin == null) {
+            if (entry == null || !GatewayCatalog.hasTrustedProject(entry)) {
+                throw ConfigurationException(
+                    "model ${quote(model)} is not pinned and has no valid bare ${GatewayCatalog.TRUSTED_NAMESPACE} project " +
+                        "with replicas in the gateway catalog",
+                )
+            }
+            return Route(entry.hosts, entry.project, pinnedModel = model)
+        }
+        if (entry == null || !GatewayCatalog.hasTrustedRepo(entry)) {
             throw ConfigurationException(
                 "model ${quote(model)} has no valid bare ${GatewayCatalog.TRUSTED_OWNER} repository with replicas " +
                     "in the gateway catalog",
@@ -140,24 +151,8 @@ internal class GatewayPolicy(
         return Route(entry.hosts, pin.repo, pinnedModel = model)
     }
 
-    /**
-     * Throws for a request that names no model, or one that is not pinned.
-     * Nothing is looked up for either, so that the catalog, which is not
-     * trusted, never gets to say which replicas serve them.
-     */
-    @Throws(ConfigurationException::class)
-    fun requireServed(model: String) {
-        served(model)
-    }
-
-    private fun served(model: String): Pinned {
-        requireNamed(model)
-        return pins[model] ?: throw ConfigurationException("model ${quote(model)} is not pinned")
-    }
-
-    /** The trust policy that [replica] is verified under: that of its pin. */
-    fun verifierFor(replica: ReplicaKey): AttestationVerifier =
-        checkNotNull(pins[replica.pinnedModel]) { "a replica of a model that is not pinned" }.verifier
+    /** The trust policy that [replica] is verified under: that of its pin, or the client's without one. */
+    fun verifierFor(replica: ReplicaKey): AttestationVerifier = pins[replica.pinnedModel]?.verifier ?: verifier
 
     internal companion object {
         /**
@@ -177,17 +172,23 @@ internal class GatewayPolicy(
         }
 
         /**
-         * What a replica is verified against, for a [reference] to one of
-         * Tinfoil's repositories. Tinfoil owns the name both as a source
-         * repository and as a registry project, so either satisfies it.
+         * What a replica is verified against: for a [reference] to a
+         * project of the trusted namespace, that project alone; for one to
+         * one of Tinfoil's repositories, the name both as a source
+         * repository and as a registry project, since Tinfoil owns it as
+         * both, so either satisfies it.
          */
-        fun pinOf(reference: String): Pin = Pin(repo = reference, project = reference)
+        fun pinOf(reference: String): Pin = if (reference.startsWith(GatewayCatalog.TRUSTED_NAMESPACE)) {
+            Pin(project = reference)
+        } else {
+            Pin(repo = reference, project = reference)
+        }
     }
 }
 
 /**
  * A replica as it is verified: where it is, what it is verified against,
- * and the pinned model whose policy applies. One host can be verified as
+ * and the model whose policy applies. One host can be verified as
  * several, so that two pins that share a host and a reference are verified
  * independently, each under its own pin's policy.
  */
@@ -282,7 +283,7 @@ internal class GatewayRouter private constructor(
     @Throws(TinfoilException::class, CancellationException::class)
     suspend fun ensureVerified(model: String): VerificationReport {
         checkOpen()
-        policy.requireServed(model)
+        GatewayPolicy.requireNamed(model)
         val route = policy.resolve(model, catalogNow())
         val (leased, report) = firstVerified(route, rank(route.hosts, model, first = null), model)
         release(leased.second)
@@ -304,7 +305,7 @@ internal class GatewayRouter private constructor(
     @Throws(TinfoilException::class, CancellationException::class)
     suspend fun reverify(model: String): VerificationReport {
         checkOpen()
-        policy.requireServed(model)
+        GatewayPolicy.requireNamed(model)
         val route = policy.resolve(model, catalogNow())
         var failure: TinfoilException? = null
         for (host in rank(route.hosts, model, first = null).take(MAX_REPLICAS_TRIED)) {
@@ -392,7 +393,7 @@ internal class GatewayRouter private constructor(
         checkOpen()
         val model = prepared.model
         // Before the catalog is read, which could otherwise serve it.
-        policy.requireServed(model)
+        GatewayPolicy.requireNamed(model)
         val route = policy.resolve(model, catalogNow())
         val prefix = prepared.cachePrefix
         val before = synchronized(lock) { rerouted[prefix] }

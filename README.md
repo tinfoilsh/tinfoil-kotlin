@@ -114,7 +114,7 @@ attested HTTP clients and pass it to `Client.create`:
 |---|---|---|
 | Router | `RouterHttpClient` | One of Tinfoil's routers, which it chooses and verifies when it is created |
 | Enclave | `EnclaveHttpClient` | An enclave that you name, verified under the `Trust` that you name for it |
-| Gateway (experimental) | `GatewayHttpClient` | A verified replica of each model that you pin, through Tinfoil's gateway, which reads everything but the body |
+| Gateway (experimental) | `GatewayHttpClient` | A verified replica of each model, through Tinfoil's gateway, which reads everything but the body |
 
 See [Routes](docs/routes.md) for the options of each route, the gateway's
 experimental API, and the HTTP clients without the OpenAI SDK.
@@ -123,9 +123,9 @@ experimental API, and the HTTP clients without the OpenAI SDK.
 
 - No request leaves before the service that it goes to is verified: an
   enclave under the `Trust` that you name, a router against its repository,
-  or, on the gateway route, a replica against its model's pin. Every
-  request, the API key included, goes only to a verified service, through
-  the gateway on that route. See
+  or, on the gateway route, a replica against its model's pin or
+  `tinfoil-inference` project. Every request, the API key included, goes
+  only to a verified service, through the gateway on that route. See
   [What is trusted](docs/verification.md#what-is-trusted).
 - With `Transport.Tls`, the default, every connection is pinned to the
   attested TLS key. With `Transport.Ehbp`, only bodies are sealed, and

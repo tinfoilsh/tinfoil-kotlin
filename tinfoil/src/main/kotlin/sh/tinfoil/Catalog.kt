@@ -6,29 +6,32 @@ import java.util.Objects
 
 /**
  * What a gateway's catalog says of one model: the repository that the
- * model's replicas run, and where the replicas are.
+ * model's replicas run or the config registry project that they are
+ * launched from, and where the replicas are.
  *
  * None of it is trusted. A catalog only proposes: each replica is verified
- * against the repository before a request is sealed to it.
+ * against the repository or the project before a request is sealed to it.
  *
  * Experimental: the gateway route is new, and this API may change or be
  * removed in a later release.
  */
 @ExperimentalTinfoilApi
 public class CatalogEntry(
-    /** The `owner/name` repository that the model's replicas run, as the gateway reports it. */
+    /** The `owner/name` repository that the model's replicas run, as the gateway reports it; empty if it names none. */
     public val repo: String,
     hosts: List<String>,
+    /** The `org/name` config registry project of the model's replicas, as the gateway reports it; empty if it names none. */
+    public val project: String = "",
 ) {
     /** The replicas: each a host with an optional port. */
     public val hosts: List<String> = hosts.immutableCopy()
 
     override fun equals(other: Any?): Boolean =
-        this === other || (other is CatalogEntry && repo == other.repo && hosts == other.hosts)
+        this === other || (other is CatalogEntry && repo == other.repo && hosts == other.hosts && project == other.project)
 
-    override fun hashCode(): Int = Objects.hash(repo, hosts)
+    override fun hashCode(): Int = Objects.hash(repo, hosts, project)
 
-    override fun toString(): String = "CatalogEntry(repo=$repo, hosts=$hosts)"
+    override fun toString(): String = "CatalogEntry(repo=$repo, hosts=$hosts, project=$project)"
 }
 
 /**
@@ -99,9 +102,12 @@ public class ReplicaVerification internal constructor(
     /** The replica: a host with an optional port, as the gateway named it. */
     public val host: String,
     models: List<String>,
-    /** What the replica was verified against: a repository, with the tag or digest of a pin that has one. */
+    /**
+     * What the replica was verified against: a repository, with the tag or
+     * digest of a pin that has one, or the project of a model without a pin.
+     */
     public val reference: String,
-    /** The model whose [ModelPin] the replica was verified under. */
+    /** The model whose [ModelPin] the replica was verified under, or the model without a pin that it was verified for. */
     public val pinnedModel: String,
     /**
      * The report of the replica's verification that requests are sent

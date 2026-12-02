@@ -16,9 +16,10 @@ who vouches for the config that it runs. It is one of the variants of
 | `Trust.EitherPin(repo, project)` | either of the first two, for the migration from v2 to v3 collateral |
 
 The router's trust is fixed to its repository, and the gateway's to the
-repository of each model. Every client also takes a `policy`, which is plain
-data: register pins, the freshness bound, and who vouches for the runtime
-and platform artifacts, Tinfoil's endorsements or your own:
+pinned repository or the `tinfoil-inference` project of each model. Every
+client also takes a `policy`, which is plain data: register pins, the
+freshness bound, and who vouches for the runtime and platform artifacts,
+Tinfoil's endorsements or your own:
 
 ```kotlin
 val client = EnclaveHttpClient.create("enclave.example.com", Trust.ProjectPin("org/project")) {

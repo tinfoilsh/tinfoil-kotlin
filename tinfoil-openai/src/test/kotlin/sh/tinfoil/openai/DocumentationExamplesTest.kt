@@ -8,7 +8,6 @@ import sh.tinfoil.AttestationException
 import sh.tinfoil.EnclaveHttpClient
 import sh.tinfoil.ExperimentalTinfoilApi
 import sh.tinfoil.GatewayHttpClient
-import sh.tinfoil.ModelPin
 import sh.tinfoil.RouterHttpClient
 import sh.tinfoil.Trust
 import sh.tinfoil.Transport
@@ -89,9 +88,7 @@ class DocumentationExamplesTest {
 
     @OptIn(ExperimentalTinfoilApi::class)
     private suspend fun gateway(apiKey: String): Client {
-        val gateway = GatewayHttpClient.create {
-            modelPins = mapOf("deepseek-v4-1-flash" to ModelPin("tinfoilsh/confidential-deepseek-v4-1-flash"))
-        }
+        val gateway = GatewayHttpClient.create()
         val client = Client.create(gateway, apiKey)
         println(gateway.models())
         return client

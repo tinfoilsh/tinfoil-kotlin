@@ -67,9 +67,11 @@ public final class sh/tinfoil/Catalog {
 }
 
 public final class sh/tinfoil/CatalogEntry {
-	public fun <init> (Ljava/lang/String;Ljava/util/List;)V
+	public fun <init> (Ljava/lang/String;Ljava/util/List;Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/util/List;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public fun equals (Ljava/lang/Object;)Z
 	public final fun getHosts ()Ljava/util/List;
+	public final fun getProject ()Ljava/lang/String;
 	public final fun getRepo ()Ljava/lang/String;
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;
