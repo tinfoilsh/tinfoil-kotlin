@@ -257,11 +257,12 @@ public class GatewayOptions internal constructor() {
     /**
      * The repository that each of these models must run, by the model's
      * name as requests give it, and optionally a trust policy for the
-     * model. The client serves these models and no others: a request for
-     * any other model fails with a [ConfigurationException] without
-     * contacting a replica. It must name at least one model, or `create`
-     * throws a [ConfigurationException]; it is empty by default. The map
-     * is copied when the block returns.
+     * model. A model that it does not name is served only from the
+     * `tinfoil-inference` config registry project that the catalog names
+     * for it, which its replicas are verified against; a request for any
+     * other model fails with a [ConfigurationException] without contacting
+     * a replica. It is empty by default. The map is copied when the block
+     * returns.
      */
     public var modelPins: Map<String, ModelPin> = emptyMap()
 
@@ -283,11 +284,11 @@ public class GatewayOptions internal constructor() {
     public var url: String? = null
 
     /**
-     * The checks that apply to the replicas of the pins without a policy of
-     * their own, on top of the repository that each is verified against. A
-     * pin's own policy replaces this one entirely. It is checked by
-     * `create` even if every pin has a policy of its own. The default
-     * keeps every default; see [Policy].
+     * The checks that apply to the replicas of the models without a pin and
+     * of the pins without a policy of their own, on top of the repository or
+     * the project that each is verified against. A pin's own policy replaces
+     * this one entirely. It is checked by `create` even if every pin has a
+     * policy of its own. The default keeps every default; see [Policy].
      */
     public var policy: Policy = Policy()
 
@@ -337,8 +338,9 @@ public class GatewayOptions internal constructor() {
      * catalog, which is then never fetched. It is called on the thread that
      * makes the request, so it must be fast, and safe to call from several
      * threads. Its entries are held to the same rule as the gateway's: a
-     * model whose repository is not `tinfoilsh/<name>`, or that has no
-     * replicas, is not served. Null fetches the gateway's catalog in
+     * model with neither a `tinfoilsh/<name>` repository nor a
+     * `tinfoil-inference/<name>` project, or that has no replicas, is not
+     * served. Null fetches the gateway's catalog in
      * `create`, and again whenever the client is used and the last fetch is
      * more than 10 seconds old; a fetch that fails keeps the last catalog.
      * Nothing is fetched while the client is idle.

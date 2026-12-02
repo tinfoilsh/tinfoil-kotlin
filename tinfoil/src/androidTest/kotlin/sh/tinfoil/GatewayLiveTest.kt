@@ -33,7 +33,7 @@ import kotlin.time.Duration.Companion.seconds
  */
 @RunWith(AndroidJUnit4::class)
 class GatewayLiveTest {
-    private val gateway = "inference-gateway.tinfoil.sh"
+    private val gateway = java.net.URI(GatewayHttpClient.DEFAULT_URL).host
 
     @Before
     fun requireOptIn() {
@@ -61,7 +61,10 @@ class GatewayLiveTest {
         Log.i(TAG, "catalog: ${catalog.entries.map { (model, entry) -> "$model=${entry.repo} x${entry.hosts.size}" }}")
         assertTrue(catalog.entries.isNotEmpty(), "the catalog lists no model that can be routed to")
         for ((model, entry) in catalog.entries) {
-            assertTrue(Regex("tinfoilsh/[A-Za-z0-9_.-]+").matches(entry.repo), "$model: ${entry.repo}")
+            assertTrue(
+                Regex("tinfoilsh/[A-Za-z0-9_.-]+").matches(entry.repo) || Regex("tinfoil-inference/[A-Za-z0-9_.-]+").matches(entry.project),
+                "$model: ${entry.repo} ${entry.project}",
+            )
             assertTrue(entry.hosts.isNotEmpty(), model)
         }
         assertFailsWith<ConfigurationException> { GatewayHttpClient.fetchCatalog("https://$gateway/") }
@@ -73,13 +76,16 @@ class GatewayLiveTest {
         val catalog = GatewayHttpClient.fetchCatalog(gateway)
         val model = catalog.entries.keys.first()
         GatewayHttpClient.create {
-            modelPins = mapOf(model to ModelPin(catalog[model]!!.repo))
+            // A model that the catalog names a project for is served without a pin.
+            if (catalog[model]!!.project.isEmpty()) {
+                modelPins = mapOf(model to ModelPin(catalog[model]!!.repo))
+            }
             onVerificationAttempt = { _, attempt -> results += attempt }
         }.use { client ->
             assertEquals(GatewayHttpClient.DEFAULT_URL, client.baseUrl.toString())
             val models = client.models()
             Log.i(TAG, "models: $models")
-            assertEquals(listOf(model), models)
+            assertTrue(model in models, "$models")
             assertEquals(emptyList(), client.replicas(), "creating a client verifies nothing")
 
             val report = client.ensureVerified(model)
@@ -93,7 +99,7 @@ class GatewayLiveTest {
             assertTrue(Regex("[0-9a-f]{64}").matches(verification.hpkePublicKey.orEmpty()), "$verification")
             val replica = client.replicas().single()
             assertEquals(report, replica.lastAttempt.report)
-            assertEquals(catalog[model]?.repo, replica.reference)
+            assertEquals(catalog[model]!!.run { project.ifEmpty { repo } }, replica.reference)
             assertTrue(replica.host in catalog[model]!!.hosts, replica.host)
             assertEquals(model, replica.pinnedModel)
             assertEquals(report, client.ensureVerified(model), "a valid verification is reused")
@@ -128,12 +134,15 @@ class GatewayLiveTest {
     @Test
     fun aPinnedModelIsVerifiedAgainstItsPinAndNoOtherModelIsServed() = live {
         val catalog = GatewayHttpClient.fetchCatalog(gateway)
-        val (model, entry) = catalog.entries.entries.first()
-        val other = catalog.entries.keys.firstOrNull { it != model }
+        // Only a model that the catalog serves from a repository alone takes a pin.
+        val pinnable = catalog.entries.filterValues { it.project.isEmpty() }
+        assumeTrue("the catalog serves no model from a repository alone", pinnable.isNotEmpty())
+        val (model, entry) = pinnable.entries.first()
+        val other = pinnable.keys.firstOrNull { it != model }
         GatewayHttpClient.create {
             modelPins = mapOf(model to ModelPin(entry.repo))
         }.use { client ->
-            assertEquals(listOf(model), client.models())
+            assertEquals(listOf(model), client.models().filter { it in pinnable })
             val verification = client.ensureVerified(model).verifiedFacts
             assertEquals(entry.repo, verification?.configRepo ?: entry.repo)
             assertEquals(model, client.replicas().single().pinnedModel)
@@ -142,7 +151,7 @@ class GatewayLiveTest {
             }
         }
         // A pin to another repository than the one that serves the model.
-        GatewayHttpClient.create { modelPins = mapOf(model to ModelPin("tinfoilsh/confidential-model-router")) }.use { client ->
+        GatewayHttpClient.create { modelPins = mapOf(model to ModelPin("${entry.repo}-other")) }.use { client ->
             val error = assertFailsWith<AttestationException> { client.ensureVerified(model) }
             Log.i(TAG, "a pin to another repository: ${error.detail}")
             assertTrue(client.replicas().all { it.lastAttempt.error != null }, "every replica that was tried failed")

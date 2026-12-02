@@ -72,27 +72,26 @@ of the model.
 ```kotlin
 import sh.tinfoil.ExperimentalTinfoilApi
 import sh.tinfoil.GatewayHttpClient
-import sh.tinfoil.ModelPin
 import sh.tinfoil.openai.Client
 
 @OptIn(ExperimentalTinfoilApi::class)
 suspend fun gateway(apiKey: String): Client {
-    val gateway = GatewayHttpClient.create {
-        modelPins = mapOf("deepseek-v4-1-flash" to ModelPin("tinfoilsh/confidential-deepseek-v4-1-flash"))
-    }
+    val gateway = GatewayHttpClient.create()
     val client = Client.create(gateway, apiKey)
     println(gateway.models())
     return client
 }
 ```
 
-A gateway client serves only the models that its `modelPins` name, so it
-requires at least one pin, and a request for any other model fails with a
-`ConfigurationException` before any replica is contacted. A model's replicas
-are verified against its pin's repository, and against one release of it if
-the pin has a tag or a digest; the gateway's catalog must name that
-repository for the model. A pin without a policy of its own takes the
-client's `policy`.
+A gateway client serves the models that its `modelPins` name, and a model
+without a pin only from the `tinfoil-inference` config registry project that
+the gateway's catalog names for it, which its replicas are verified against;
+a request for any other model fails with a `ConfigurationException` before
+any replica is contacted. A pinned model's replicas are verified against its
+pin's repository, and against one release of it if the pin has a tag or a
+digest; the gateway's catalog must name that repository for the model. A
+model without a pin, and a pin without a policy of its own, take the client's
+`policy`.
 
 The gateway client verifies each model's replicas separately, so its
 `ensureVerified(model)` and `reverify(model)` take the model. `reverify`

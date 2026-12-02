@@ -55,6 +55,8 @@ class GatewayCatalogTest {
 
     private fun entry(repo: String, vararg hosts: String) = CatalogEntry(repo, hosts.toList())
 
+    private fun projectEntry(project: String, vararg hosts: String) = CatalogEntry("", hosts.toList(), project)
+
     private fun assertRefused(text: String, why: String? = null) {
         val error = assertFailsWith<NetworkException>(text.take(80)) { parse(text) }
         assertTrue(error.detail.startsWith("decoding gateway catalog: "), error.detail)
@@ -66,16 +68,23 @@ class GatewayCatalogTest {
     // Reading.
 
     @Test
-    fun onlyEntriesWithABareRepositoryOfTinfoilsAndAReplicaAreKept() {
+    fun onlyEntriesWithABareRepositoryOrProjectOfTinfoilsAndAReplicaAreKept() {
         val catalog = parse(
             """{
                 "ok": {"repo": "tinfoilsh/ok", "hosts": ["a.example"]},
                 "tagged": {"repo": "tinfoilsh/ok@v1", "hosts": ["a.example"]},
                 "other": {"repo": "acme/ok", "hosts": ["a.example"]},
-                "empty": {"repo": "tinfoilsh/empty", "hosts": []}
+                "empty": {"repo": "tinfoilsh/empty", "hosts": []},
+                "project": {"project": "tinfoil-inference/ok", "hosts": ["a.example"]},
+                "revision": {"project": "tinfoil-inference/ok@v1", "hosts": ["a.example"]},
+                "other project": {"project": "acme/ok", "hosts": ["a.example"]},
+                "empty project": {"project": "tinfoil-inference/empty", "hosts": []}
             }""",
         )
-        assertEquals(Catalog(mapOf("ok" to entry("tinfoilsh/ok", "a.example"))), catalog)
+        assertEquals(
+            Catalog(mapOf("ok" to entry("tinfoilsh/ok", "a.example"), "project" to projectEntry("tinfoil-inference/ok", "a.example"))),
+            catalog,
+        )
     }
 
     @Test
@@ -95,6 +104,32 @@ class GatewayCatalogTest {
         }
         assertFalse(GatewayCatalog.isTrusted(entry("tinfoilsh/a")), "an entry without replicas")
         assertFalse(GatewayCatalog.isTrusted(null))
+    }
+
+    @Test
+    fun aProjectIsTrustedOnlyAsOneNameUnderTheInferenceNamespace() {
+        val digest = "ab".repeat(32)
+        val refused = listOf(
+            "", "tinfoil-inference", "tinfoil-inference/", "tinfoil-inference//", "tinfoil-inference/a/b", "tinfoil-inference/a@v1",
+            "tinfoil-inference/a@sha256:$digest", "tinfoil-inference/a@v1@sha256:$digest", "tinfoil-inference/a@",
+            "Tinfoil-inference/a", "TINFOIL-INFERENCE/a", " tinfoil-inference/a", "tinfoil-inference/a ", "tinfoil-inference/a\n",
+            "tinfoil-inference/a b", "tinfoil-inference/a:b", "tinfoil-inference/\u00e9", "tinfoil_inference/a",
+            "tinfoil-inference2/a", "tinfoilsh/a", "acme/a", "acme/tinfoil-inference/a", "tinfoil-inference/a\u0000",
+        )
+        for (project in refused) {
+            assertFalse(GatewayCatalog.isTrusted(projectEntry(project, "a.example")), project)
+        }
+        for (project in listOf("tinfoil-inference/a", "tinfoil-inference/model-5_3.x", "tinfoil-inference/A-Z_09")) {
+            assertTrue(GatewayCatalog.hasTrustedProject(projectEntry(project, "a.example")), project)
+            assertTrue(GatewayCatalog.isTrusted(projectEntry(project, "a.example")), project)
+            assertFalse(GatewayCatalog.hasTrustedRepo(projectEntry(project, "a.example")), project)
+            assertFalse(GatewayCatalog.isTrusted(entry(project, "a.example")), "$project as a repository")
+        }
+        assertFalse(GatewayCatalog.hasTrustedProject(entry("tinfoilsh/a", "a.example")), "a repository is not a project")
+        assertFalse(GatewayCatalog.isTrusted(projectEntry("tinfoil-inference/a")), "an entry without replicas")
+        val both = CatalogEntry("tinfoilsh/a", listOf("a.example"), "tinfoil-inference/a")
+        assertTrue(GatewayCatalog.hasTrustedRepo(both) && GatewayCatalog.hasTrustedProject(both))
+        assertFalse(GatewayCatalog.hasTrustedProject(null))
     }
 
     @Test
@@ -139,6 +174,8 @@ class GatewayCatalogTest {
             "{$ok,\"m\":7}", "{$ok,\"m\":\"tinfoilsh/m\"}", "{$ok,\"m\":[]}", "{$ok,\"m\":true}",
             "{$ok,\"m\":{\"repo\":7,\"hosts\":[\"a.example\"]}}",
             "{$ok,\"m\":{\"repo\":[\"tinfoilsh/m\"],\"hosts\":[\"a.example\"]}}",
+            "{$ok,\"m\":{\"project\":7,\"hosts\":[\"a.example\"]}}",
+            "{$ok,\"m\":{\"repo\":\"tinfoilsh/m\",\"project\":[\"tinfoil-inference/m\"],\"hosts\":[\"a.example\"]}}",
             "{$ok,\"m\":{\"repo\":\"tinfoilsh/m\",\"hosts\":\"a.example\"}}",
             "{$ok,\"m\":{\"repo\":\"tinfoilsh/m\",\"hosts\":{\"0\":\"a.example\"}}}",
             "{$ok,\"m\":{\"repo\":\"tinfoilsh/m\",\"hosts\":[\"a.example\",7]}}",
@@ -166,6 +203,8 @@ class GatewayCatalogTest {
         assertRefused("""{"m":{"repo":"tinfoilsh/a","repo":"tinfoilsh/b","hosts":["a.example"]}}""", "twice")
         assertRefused("""{"m":{"repo":"tinfoilsh/a","rep\u006f":null,"hosts":["a.example"]}}""", "twice")
         assertRefused("""{"m":{"repo":"tinfoilsh/a","hosts":["a.example"],"hosts":["evil.example"]}}""", "twice")
+        assertRefused("""{"m":{"project":"tinfoil-inference/a","project":"tinfoil-inference/b","hosts":["a.example"]}}""", "twice")
+        assertRefused("""{"m":{"project":"tinfoil-inference/a","pr\u006fject":null,"hosts":["a.example"]}}""", "twice")
         // The same name in two entries, or deeper, is not a repeat.
         assertEquals(2, parse("""{"m":$a,"n":{"repo":"tinfoilsh/b","hosts":["b.example"],"x":{"repo":1,"repo":2}}}""").entries.size)
     }
@@ -216,7 +255,10 @@ class GatewayCatalogTest {
         assertEquals(Catalog(mapOf("m" to entry("tinfoilsh/m", "a.example"))), catalog)
         assertEquals(Catalog(mapOf("m" to entry("tinfoilsh/m", "a.example"))).hashCode(), catalog.hashCode())
         assertNull(catalog["n"])
-        assertEquals("Catalog({m=CatalogEntry(repo=tinfoilsh/m, hosts=[a.example])})", catalog.toString())
+        assertEquals("Catalog({m=CatalogEntry(repo=tinfoilsh/m, hosts=[a.example], project=)})", catalog.toString())
+        assertFalse(entry("tinfoilsh/m", "a.example") == CatalogEntry("tinfoilsh/m", listOf("a.example"), "tinfoil-inference/m"))
+        assertEquals(projectEntry("tinfoil-inference/m", "a.example"), projectEntry("tinfoil-inference/m", "a.example"))
+        assertEquals(projectEntry("tinfoil-inference/m", "a.example").hashCode(), projectEntry("tinfoil-inference/m", "a.example").hashCode())
     }
 
     // Fetching.

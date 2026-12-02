@@ -219,9 +219,11 @@ class MainThreadSafetyTest {
     @Test
     fun aGatewayClientIsCreatedUsedAndClosedOnTheMainThread() {
         requireLive()
-        val (model, entry) = fromMain { GatewayHttpClient.fetchCatalog("inference-gateway.tinfoil.sh") }.entries.entries.first()
-        val client = fromMain { GatewayHttpClient.create { modelPins = mapOf(model to ModelPin(entry.repo)) } }
-        assertEquals(listOf(model), fromMain { client.models() })
+        val gateway = java.net.URI(GatewayHttpClient.DEFAULT_URL).host
+        val (model, entry) = fromMain { GatewayHttpClient.fetchCatalog(gateway) }.entries.entries.first()
+        // A model that the catalog names a project for is served without a pin.
+        val client = fromMain { GatewayHttpClient.create { if (entry.project.isEmpty()) modelPins = mapOf(model to ModelPin(entry.repo)) } }
+        assertTrue(model in fromMain { client.models() })
         fromMain { client.ensureVerified(model) }
         val chat = Request.Builder()
             .url(client.baseUrl.resolve("chat/completions")!!)
@@ -234,7 +236,7 @@ class MainThreadSafetyTest {
 
         onMain { client.close() }
 
-        fromMain { GatewayHttpClient.fetchCatalog("inference-gateway.tinfoil.sh") }
+        fromMain { GatewayHttpClient.fetchCatalog(gateway) }
     }
 
     private companion object {

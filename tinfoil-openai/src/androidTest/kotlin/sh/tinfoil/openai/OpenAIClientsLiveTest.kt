@@ -58,18 +58,27 @@ class OpenAIClientsLiveTest {
 
     private fun live(block: suspend () -> Unit) = runBlocking { withTimeout(240.seconds) { block() } }
 
-    private fun params(prompt: String = "Reply with the single word: ready") =
-        ChatCompletionCreateParams.builder().model(MODEL).addUserMessage(prompt).maxCompletionTokens(64).build()
+    private fun params(model: String, prompt: String = "Reply with the single word: ready") =
+        ChatCompletionCreateParams.builder().model(model).addUserMessage(prompt).maxCompletionTokens(64).build()
+
+    /** A chat model that the router lists. A test that needs one is skipped if the router lists none. */
+    private suspend fun chatModel(async: OpenAIClientAsync): String {
+        val model = async.models().list().await().data()
+            .firstOrNull { it._allProperties()["type"]?.asString()?.orElse(null) == "chat" }?.id()
+        assumeTrue("the router lists no chat model", model != null)
+        return model!!
+    }
 
     /** A chat request under a key that is none is answered by the router, with an error of the API's own. */
     private suspend fun assertRefused(name: String, openAI: OpenAIClient, async: OpenAIClientAsync) {
-        val error = assertFailsWith<UnauthorizedException> { openAI.chat().completions().create(params()) }
+        val model = chatModel(async)
+        val error = assertFailsWith<UnauthorizedException> { openAI.chat().completions().create(params(model)) }
         Log.i(TAG, "$name: a chat under a key that is none was refused with ${error.javaClass.simpleName} (${error.statusCode()})")
         assertEquals(401, error.statusCode())
         assertNull(error.tinfoilException, "the refusal is the API's, not this SDK's")
 
         val streamed = assertFailsWith<UnauthorizedException> {
-            async.chat().completions().createStreaming(params()).asFlow().toList()
+            async.chat().completions().createStreaming(params(model)).asFlow().toList()
         }
         assertEquals(error.statusCode(), streamed.statusCode())
     }
@@ -81,12 +90,13 @@ class OpenAIClientsLiveTest {
     }
 
     private suspend fun assertChats(name: String, openAI: OpenAIClient, async: OpenAIClientAsync) {
-        val answer = openAI.chat().completions().create(params())
+        val model = chatModel(async)
+        val answer = openAI.chat().completions().create(params(model))
         val text = answer.choices().first().message().content().orElse("")
         Log.i(TAG, "$name: a chat completion of ${text.length} characters, model ${answer.model()}")
         assertNotNull(answer.id())
 
-        val chunks = async.chat().completions().createStreaming(params("Count from one to five.")).asFlow().toList()
+        val chunks = async.chat().completions().createStreaming(params(model, "Count from one to five.")).asFlow().toList()
         val streamed = chunks.flatMap { it.choices() }.mapNotNull { it.delta().content().orElse(null) }.joinToString("")
         Log.i(TAG, "$name: a streamed completion in ${chunks.size} chunks, ${streamed.length} characters")
         assertTrue(chunks.size > 1, "the completion arrived in ${chunks.size} chunk(s)")
@@ -142,7 +152,6 @@ class OpenAIClientsLiveTest {
 
     private companion object {
         const val TAG = "TinfoilLive"
-        const val MODEL = "gpt-oss-120b"
 
         /** Has the shape of a credential, and is none. */
         const val NOT_A_KEY = "not-an-api-key"

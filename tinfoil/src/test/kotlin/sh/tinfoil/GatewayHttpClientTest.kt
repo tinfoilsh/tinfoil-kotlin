@@ -86,10 +86,6 @@ class GatewayHttpClientTest {
     fun everyOptionIsCheckedBeforeAnyIo() = test {
         val pin = mapOf("m" to ModelPin("tinfoilsh/m"))
         val refused: List<Pair<String, suspend () -> Unit>> = listOf(
-            "requires at least one model pin" to {
-                gateway.track(GatewayHttpClient.create(gateway.internals()) { url = gateway.baseUrl })
-            },
-            "requires at least one model pin" to { gateway.client(modelPins = emptyMap()) },
             "must belong to tinfoilsh/" to { gateway.client(modelPins = mapOf("m" to ModelPin("acme/m"))) },
             "must belong to tinfoilsh/" to { gateway.client(modelPins = mapOf("m" to ModelPin(""))) },
             "must belong to tinfoilsh/" to { gateway.client(modelPins = mapOf("m" to ModelPin("Tinfoilsh/m"))) },
@@ -263,9 +259,9 @@ class GatewayHttpClientTest {
             "empty" to ModelPin("tinfoilsh/empty"),
             "absent" to ModelPin("tinfoilsh/absent"),
         )
-        // A model without a pin is not served, whatever the catalog says;
-        // nor is a pin whose repository the catalog does not name, or that
-        // the catalog has no usable entry for.
+        // A model without a pin is not served from a repository; nor is a
+        // pin whose repository the catalog does not name, or that the
+        // catalog has no usable entry for.
         assertEquals(listOf("alpha", "zeta"), gateway.client(modelPins = pins).models())
         assertEquals(emptyList(), gateway.client().models())
         assertEquals(0, gateway.verifier.verifications.get())
@@ -317,7 +313,7 @@ class GatewayHttpClientTest {
         assertEquals(listOf("m"), client.models())
 
         val error = assertFailsWith<ConfigurationException> { client.ensureVerified("added") }
-        assertEquals("model \"added\" is not pinned", error.detail)
+        assertEquals("model \"added\" $NOT_SERVED", error.detail)
         assertFailsWith<ConfigurationException> { client.execute(client.post(chat(model = "added"))) }
         assertEquals(emptyList(), gateway.attestationFetches)
         assertEquals(0, gateway.verifier.verifications.get())
@@ -726,25 +722,98 @@ class GatewayHttpClientTest {
     }
 
     @Test
-    fun aModelWithoutAPinIsRefusedBeforeAnyIo() = test {
-        val reads = AtomicInteger()
+    fun aModelWithoutAPinIsNotServedFromARepository() = test {
         val client = gateway.unverified(
             modelPins = mapOf("pinned" to ModelPin("tinfoilsh/pinned")),
             catalog = {
-                reads.incrementAndGet()
                 entries("pinned" to ("tinfoilsh/pinned" to listOf("a.example")), "plain" to ("tinfoilsh/plain" to listOf("a.example")))
             },
         )
         val error = assertFailsWith<ConfigurationException> { client.execute(client.post(chat(model = "plain"))) }
-        assertEquals("model \"plain\" is not pinned", error.detail)
+        assertEquals("model \"plain\" $NOT_SERVED", error.detail)
         assertFailsWith<ConfigurationException> { client.ensureVerified("plain") }
         assertFailsWith<ConfigurationException> {
             client.execute(Request.Builder().url(client.baseUrl.resolve("v1/models")!!).header("X-Tinfoil-Model", "plain").build())
         }
         assertNoIo()
-        assertEquals(0, reads.get(), "the catalog is not read for a model without a pin")
         client.execute(client.post(chat(model = "pinned"))).close()
         assertEquals(1, gateway.received.size)
+    }
+
+    @Test
+    fun aModelWithoutAPinIsVerifiedAgainstTheProjectThatTheCatalogNamesUnderTheClientsPolicy() = test {
+        gateway.catalog = {
+            MockResponse().setBody(
+                """{"project":{"repo":"tinfoilsh/project","project":"tinfoil-inference/project","hosts":["a.example"]},""" +
+                    """"pinned":{"repo":"tinfoilsh/pinned","project":"tinfoil-inference/pinned","hosts":["a.example"]}}""",
+            )
+        }
+        val ownPins = CopyOnWriteArrayList<Pin>()
+        val own = FakeVerifier { document, _, pin ->
+            ownPins += pin
+            gateway.endorsement(document.toString(Charsets.UTF_8))
+        }
+        gateway.verifierFor = { policy -> own.takeIf { policy.freshnessMaxAgeNs == 3_600_000_000_000 } }
+        val client = gateway.client(modelPins = mapOf("pinned" to ModelPin("tinfoilsh/pinned", Policy(freshnessMaxAge = 1.hours))))
+        assertEquals(listOf("pinned", "project"), client.models())
+
+        client.execute(client.post(chat(model = "project"))).close()
+        client.execute(client.post(chat(model = "pinned"))).close()
+
+        // The model without a pin was appraised by the client's verifier,
+        // against the project alone; a pin wins over the catalog's project.
+        assertEquals(listOf("a.example" to Pin(project = "tinfoil-inference/project")), gateway.verified)
+        assertEquals(listOf(Pin(repo = "tinfoilsh/pinned", project = "tinfoilsh/pinned")), ownPins)
+        assertEquals(
+            listOf(
+                Triple("a.example", "tinfoil-inference/project", "project"),
+                Triple("a.example", "tinfoilsh/pinned", "pinned"),
+            ),
+            client.replicas().map { Triple(it.host, it.reference, it.pinnedModel) },
+        )
+        assertEquals(2, gateway.received.count { it.sealed })
+    }
+
+    @Test
+    fun aModelWithoutAPinIsServedOnlyFromABareProjectOfTheTrustedNamespace() = test {
+        val hosts = listOf("a.example")
+        val client = gateway.unverified(
+            modelPins = emptyMap(),
+            catalog = {
+                Catalog(
+                    mapOf(
+                        "project" to CatalogEntry("", hosts, "tinfoil-inference/project"),
+                        "repository" to CatalogEntry("tinfoilsh/repository", hosts),
+                        "elsewhere" to CatalogEntry("", hosts, "tinfoilsh/elsewhere"),
+                        "revision" to CatalogEntry("", hosts, "tinfoil-inference/revision@v1"),
+                        "empty" to CatalogEntry("", emptyList(), "tinfoil-inference/empty"),
+                    ),
+                )
+            },
+        )
+        assertEquals(listOf("project"), client.models())
+        for (model in listOf("repository", "elsewhere", "revision", "empty", "missing")) {
+            val error = assertFailsWith<ConfigurationException>(model) { client.ensureVerified(model) }
+            assertEquals("model \"$model\" $NOT_SERVED", error.detail)
+            assertFailsWith<ConfigurationException>(model) { client.execute(client.post(chat(model = model))) }
+        }
+        assertNoIo()
+    }
+
+    @Test
+    fun aClientWithoutPinsServesTheProjectsOfTheGatewaysCatalog() = test {
+        gateway.catalog = {
+            MockResponse().setBody(
+                """{"m":{"project":"tinfoil-inference/m","hosts":["a.example"]},"n":{"repo":"tinfoilsh/n","hosts":["b.example"]}}""",
+            )
+        }
+        val client = GatewayHttpClient.create(gateway.internals()) { url = gateway.baseUrl }.also(gateway::track)
+        assertEquals(listOf("m"), client.models())
+
+        client.execute(client.post(chat())).close()
+
+        assertEquals("a.example", gateway.received.single().request.getHeader("X-Tinfoil-Seal"))
+        assertEquals(listOf("a.example" to Pin(project = "tinfoil-inference/m")), gateway.verified)
     }
 
     @Test
@@ -977,7 +1046,7 @@ class GatewayHttpClientTest {
     }
 
     @Test
-    fun reverifyRefusesAModelWithoutAPinAndVerifiesNothing() = test {
+    fun reverifyRefusesAModelThatIsNotServedAndVerifiesNothing() = test {
         gateway.serve("test-model" to ("tinfoilsh/m" to replicas))
         val client = gateway.client()
 
@@ -1370,6 +1439,7 @@ class GatewayHttpClientTest {
 
     private companion object {
         const val API_KEY = "test-api-key"
+        const val NOT_SERVED = "is not pinned and has no valid bare tinfoil-inference/ project with replicas in the gateway catalog"
         const val PROMPT = "a-prompt-that-must-not-be-seen-on-the-wire"
         const val SPEC_BODY = """{"model":"test-model","messages":[{"role":"user","content":"hello"}]}"""
         const val SPEC_SALT = "DpKycpNLBpMrAyjpNCVBx66rSpZVwsZJPz5Ty66bBy8"

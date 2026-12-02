@@ -35,12 +35,14 @@ import java.io.IOException
  * the model may read. Protocol upgrades, such as WebSockets, and `CONNECT`
  * are refused, because sealing cannot protect them.
  *
- * The client serves only the models that it has a [ModelPin] for, and
- * needs at least one. A model's replicas are verified against its pin,
- * under the pin's trust policy, and the gateway's catalog must name the
- * pin's repository for the model. A request for any other model, one that
- * the catalog lists included, fails with a [ConfigurationException] before
- * any replica is contacted.
+ * The client serves the models that it has a [ModelPin] for: a model's
+ * replicas are verified against its pin, under the pin's trust policy, and
+ * the gateway's catalog must name the pin's repository for the model. A
+ * model without a pin is served only from the `tinfoil-inference` config
+ * registry project that the catalog names for it, which its replicas are
+ * verified against. A request for any other model, one that the catalog
+ * lists included, fails with a [ConfigurationException] before any replica
+ * is contacted.
  *
  * Send requests with [execute], or hand the client, which is an OkHttp
  * [Call.Factory], to a library that is built on OkHttp.
@@ -80,9 +82,10 @@ public class GatewayHttpClient private constructor(
 
     /**
      * The models that the client serves: those of the gateway's catalog
-     * that the client has pins for, whose repository the catalog names,
-     * sorted. No replica is verified for this, so a model that is listed
-     * can still fail to verify.
+     * that the client has pins for, whose repository the catalog names, and
+     * those without a pin that the catalog names a `tinfoil-inference`
+     * project for, sorted. No replica is verified for this, so a model that
+     * is listed can still fail to verify.
      *
      * The catalog is fetched again if the last fetch is more than 10
      * seconds old; a fetch that fails keeps the last catalog, so only the
@@ -105,8 +108,7 @@ public class GatewayHttpClient private constructor(
      * safe to call from the main thread.
      *
      * @throws ConfigurationException if the client is closed or does not
-     *   serve [model]: it is not pinned, which is checked before the
-     *   catalog is read, or it is not in the catalog.
+     *   serve [model]: the catalog has no usable entry for it.
      * @throws NetworkException if no replica's attestation document can be
      *   fetched.
      * @throws AttestationException if no replica of the model is to be
@@ -134,9 +136,8 @@ public class GatewayHttpClient private constructor(
      * are not verified. It is safe to call from the main thread.
      *
      * @throws ConfigurationException if the client is closed or does not
-     *   serve [model]: it is not pinned, which is checked before the
-     *   catalog is read and before any replica is verified, or it is not in
-     *   the catalog.
+     *   serve [model]: the catalog has no usable entry for it, which is
+     *   checked before any replica is verified.
      * @throws NetworkException as described above, or if the catalog
      *   cannot be fetched.
      * @throws AttestationException if no replica of the model is to be
@@ -376,8 +377,9 @@ public class GatewayHttpClient private constructor(
          * with an optional port, from `https://<host>/catalog`, and
          * returns the models in it that a client can be
          * routed to: those whose replicas run a repository of Tinfoil's,
-         * `tinfoilsh/<name>`, named without a tag or a digest, and that
-         * have at least one replica.
+         * `tinfoilsh/<name>`, or a config registry project of Tinfoil's
+         * model enclaves, `tinfoil-inference/<name>`, named without a tag,
+         * a revision or a digest, and that have at least one replica.
          *
          * The catalog is fetched over HTTPS only, redirects included,
          * within 10 seconds and 2 MiB, and it is not trusted: it says where
