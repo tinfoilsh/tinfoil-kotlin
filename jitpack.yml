@@ -1,0 +1,7 @@
+# JitPack builds the two artifacts from the tagged commit and serves them as
+# com.github.tinfoilsh.tinfoil-kt:<module>:<tag>. The JDK is the one CI
+# builds with. Only publishing runs here: CI has already tested the commit.
+jdk:
+  - openjdk17
+install:
+  - ./gradlew --no-daemon --console=plain publishToMavenLocal

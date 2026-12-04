@@ -151,6 +151,17 @@ instrumented tests run.
 The SDK's version is `version` in `gradle.properties`, for both modules, and
 `Tinfoil.VERSION` is generated from it.
 
+### Releasing
+
+[JitPack](https://jitpack.io/#tinfoilsh/tinfoil-kt) builds both artifacts
+from a release tag, with `jitpack.yml`, and serves them as
+`com.github.tinfoilsh.tinfoil-kt:tinfoil:<tag>` and
+`com.github.tinfoilsh.tinfoil-kt:tinfoil-openai:<tag>`. To release, set
+`version` in `gradle.properties` to the new version, update the version in
+the README's install section, commit, and tag that commit `v<version>`. The
+first request for the artifacts makes JitPack build them; its log is at
+`https://jitpack.io/com/github/tinfoilsh/tinfoil-kt/tinfoil/<tag>/build.log`.
+
 The public API of each module is pinned, in `tinfoil/api/tinfoil.api` and
 `tinfoil-openai/api/tinfoil-openai.api`, and `apiCheck` fails when the code
 and those files disagree. After a deliberate change to the API, run

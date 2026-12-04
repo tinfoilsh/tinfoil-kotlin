@@ -25,7 +25,9 @@ version. A class's package names its artifact.
   tests of `tinfoil-openai` use. They are not part of an artifact and are
   never published.
 - `build-logic/`: the convention plugin `tinfoil.android-library`, which
-  holds what the two modules' builds have in common.
+  holds what the two modules' builds have in common, their publication
+  included: the release variant with its sources, and never the test
+  fixtures.
 - `tinfoil-go.properties`: the tinfoil-go release whose `TinfoilGo.aar` is
   the attestation verifier library, and that library's SHA-256. The build
   downloads it and refuses it unless its SHA-256 is the pinned one. Change
@@ -101,7 +103,7 @@ A task that is named without a module runs in both modules; `:tinfoil:` or
   is left out of the API dumps (`nonPublicMarkers` in the root build file)
   and has no compatibility promise, which is sound only because the two
   artifacts are released together and `tinfoil-openai` depends on exactly
-  its own version of `tinfoil`; keep that so when publishing is set up. A
+  its own version of `tinfoil`; keep that so. A
   marked function is `@JvmSynthetic`.
 - Nothing that is marked `@InternalTinfoilApi` may take or reveal a verifier,
   a trust anchor, a clock or a proxy: an app that opts in must gain nothing
