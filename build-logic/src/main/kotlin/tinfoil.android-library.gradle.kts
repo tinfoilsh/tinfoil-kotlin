@@ -9,6 +9,7 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 plugins {
     id("com.android.library")
     id("org.jetbrains.kotlin.android")
+    id("maven-publish")
 }
 
 // TINFOIL_CONFORMANCE=1, or the tinfoilConformance Gradle property, selects
@@ -69,6 +70,46 @@ android {
         abortOnError = true
         // Versions are pinned and bumped deliberately, in their own changes.
         disable += setOf("GradleDependency", "AndroidGradlePluginVersion", "NewerVersionAvailable")
+    }
+
+    // Only the release variant is published, with its sources.
+    publishing {
+        singleVariant("release") {
+            withSourcesJar()
+        }
+    }
+}
+
+// JitPack builds the artifacts from a tag with `publishToMavenLocal` and
+// serves them as com.github.tinfoilsh.tinfoil-kt:<module>:<tag>; see
+// CONTRIBUTING.md. The coordinates are the project's group, name and
+// version, from gradle.properties.
+afterEvaluate {
+    // AGP adds a module's test fixtures to its component. Those of tinfoil
+    // replace the trust anchors and the verifier, so they are never
+    // published; see AGENTS.md.
+    val component = components["release"] as AdhocComponentWithVariants
+    val testFixturesVariants = Regex(".*TestFixtures.*(Api|Runtime)Publication")
+    configurations.matching { testFixturesVariants.matches(it.name) }.configureEach {
+        component.withVariantsFromConfiguration(this) { skip() }
+    }
+    publishing {
+        publications {
+            register<MavenPublication>("release") {
+                from(component)
+                pom {
+                    name.set(project.name)
+                    url.set("https://github.com/tinfoilsh/tinfoil-kt")
+                    licenses {
+                        license {
+                            name.set("Apache-2.0")
+                            url.set("https://github.com/tinfoilsh/tinfoil-kt/blob/main/LICENSE")
+                        }
+                    }
+                    scm { url.set("https://github.com/tinfoilsh/tinfoil-kt") }
+                }
+            }
+        }
     }
 }
 

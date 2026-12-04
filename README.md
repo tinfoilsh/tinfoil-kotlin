@@ -2,32 +2,31 @@
 
 A Kotlin client for verifiably private AI inference with [Tinfoil](https://tinfoil.sh).
 
-This SDK is in pre-release: no version is published yet, and the API may still
-change before the first release. Until then, build it from source as
-[CONTRIBUTING.md](CONTRIBUTING.md#development) describes.
+The SDK is at 0.x: the API may still change between releases, and every
+change to it is marked in the release notes.
 
 ## Install
 
-The SDK is two artifacts, with the same version. They are **not yet
-published**, and their coordinates may still change. Once a release is out,
-an app depends on them like this:
+The SDK is two artifacts, with the same version, which
+[JitPack](https://jitpack.io/#tinfoilsh/tinfoil-kt) builds from this
+repository's release tags. An app depends on them like this:
 
 ```kotlin
 dependencies {
     // The OpenAI clients. It brings `tinfoil` with it.
-    implementation("sh.tinfoil:tinfoil-openai:<version>")
+    implementation("com.github.tinfoilsh.tinfoil-kt:tinfoil-openai:v0.1.0")
 
     // Or only the verifier and the attested HTTP clients.
-    implementation("sh.tinfoil:tinfoil:<version>")
+    implementation("com.github.tinfoilsh.tinfoil-kt:tinfoil:v0.1.0")
 }
 ```
 
-- `sh.tinfoil:tinfoil-openai` is for apps that call the inference API
+- `tinfoil-openai` is for apps that call the inference API
   through the [OpenAI Java SDK](https://github.com/openai/openai-java):
   `Client`, which is built on top of an attested HTTP client of
   `tinfoil`, in the package `sh.tinfoil.openai`. It depends on
   `tinfoil`, and on the OpenAI SDK, which is large; see [App size](docs/app-size.md).
-- `sh.tinfoil:tinfoil` is the attestation verifier and the attested HTTP
+- `tinfoil` is the attestation verifier and the attested HTTP
   clients, `EnclaveHttpClient`, `RouterHttpClient` and `GatewayHttpClient`,
   in the package `sh.tinfoil`. Use it alone when the app makes its own HTTP
   requests, or brings another API client that takes an OkHttp
@@ -35,10 +34,10 @@ dependencies {
 
 Both need Android 8.0 (API level 26) or later.
 
-`tinfoil` depends on the
-[EHBP client](https://github.com/tinfoilsh/encrypted-http-body-protocol),
-which is published only through JitPack, so the app's build must also name
-that repository, and should use it for that one module and nothing else:
+JitPack builds an artifact for any GitHub repository that it is asked for,
+so the app's build should use that repository for these artifacts and for the
+[EHBP client](https://github.com/tinfoilsh/encrypted-http-body-protocol)
+that `tinfoil` depends on, and for nothing else:
 
 ```kotlin
 // settings.gradle.kts
@@ -48,7 +47,10 @@ dependencyResolutionManagement {
         mavenCentral()
         exclusiveContent {
             forRepository { maven("https://jitpack.io") }
-            filter { includeModule("com.github.tinfoilsh", "encrypted-http-body-protocol") }
+            filter {
+                includeGroup("com.github.tinfoilsh.tinfoil-kt")
+                includeModule("com.github.tinfoilsh", "encrypted-http-body-protocol")
+            }
         }
     }
 }
