@@ -8,16 +8,16 @@ change to it is marked in the release notes.
 ## Install
 
 The SDK is two artifacts, with the same version, which
-[JitPack](https://jitpack.io/#tinfoilsh/tinfoil-kt) builds from this
+[JitPack](https://jitpack.io/#tinfoilsh/tinfoil-kotlin) builds from this
 repository's release tags. An app depends on them like this:
 
 ```kotlin
 dependencies {
     // The OpenAI clients. It brings `tinfoil` with it.
-    implementation("com.github.tinfoilsh.tinfoil-kt:tinfoil-openai:v0.1.0")
+    implementation("com.github.tinfoilsh.tinfoil-kotlin:tinfoil-openai:v0.1.0")
 
     // Or only the verifier and the attested HTTP clients.
-    implementation("com.github.tinfoilsh.tinfoil-kt:tinfoil:v0.1.0")
+    implementation("com.github.tinfoilsh.tinfoil-kotlin:tinfoil:v0.1.0")
 }
 ```
 
@@ -48,7 +48,7 @@ dependencyResolutionManagement {
         exclusiveContent {
             forRepository { maven("https://jitpack.io") }
             filter {
-                includeGroup("com.github.tinfoilsh.tinfoil-kt")
+                includeGroup("com.github.tinfoilsh.tinfoil-kotlin")
                 includeModule("com.github.tinfoilsh", "encrypted-http-body-protocol")
             }
         }

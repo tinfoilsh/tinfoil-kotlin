@@ -111,7 +111,7 @@ conformance build fails:
 
 ```bash
 # in a tinfoil-go checkout at the tag in tinfoil-go.properties
-git checkout "$(sed -n 's/^version=//p' /path/to/tinfoil-kt/tinfoil-go.properties)"
+git checkout "$(sed -n 's/^version=//p' /path/to/tinfoil-kotlin/tinfoil-go.properties)"
 bash scripts/setup-mobile.sh
 MOBILE_BUILD_TAGS=tinfoil_conformance \
   bash scripts/build-mobile-android.sh /path/to/TinfoilGo-conformance.aar
@@ -153,14 +153,14 @@ The SDK's version is `version` in `gradle.properties`, for both modules, and
 
 ### Releasing
 
-[JitPack](https://jitpack.io/#tinfoilsh/tinfoil-kt) builds both artifacts
+[JitPack](https://jitpack.io/#tinfoilsh/tinfoil-kotlin) builds both artifacts
 from a release tag, with `jitpack.yml`, and serves them as
-`com.github.tinfoilsh.tinfoil-kt:tinfoil:<tag>` and
-`com.github.tinfoilsh.tinfoil-kt:tinfoil-openai:<tag>`. To release, set
+`com.github.tinfoilsh.tinfoil-kotlin:tinfoil:<tag>` and
+`com.github.tinfoilsh.tinfoil-kotlin:tinfoil-openai:<tag>`. To release, set
 `version` in `gradle.properties` to the new version, update the version in
 the README's install section, commit, and tag that commit `v<version>`. The
 first request for the artifacts makes JitPack build them; its log is at
-`https://jitpack.io/com/github/tinfoilsh/tinfoil-kt/tinfoil/<tag>/build.log`.
+`https://jitpack.io/com/github/tinfoilsh/tinfoil-kotlin/tinfoil/<tag>/build.log`.
 
 The public API of each module is pinned, in `tinfoil/api/tinfoil.api` and
 `tinfoil-openai/api/tinfoil-openai.api`, and `apiCheck` fails when the code
