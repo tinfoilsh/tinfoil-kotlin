@@ -81,7 +81,7 @@ android {
 }
 
 // JitPack builds the artifacts from a tag with `publishToMavenLocal` and
-// serves them as com.github.tinfoilsh.tinfoil-kt:<module>:<tag>; see
+// serves them as com.github.tinfoilsh.tinfoil-kotlin:<module>:<tag>; see
 // CONTRIBUTING.md. The coordinates are the project's group, name and
 // version, from gradle.properties.
 afterEvaluate {
@@ -99,14 +99,14 @@ afterEvaluate {
                 from(component)
                 pom {
                     name.set(project.name)
-                    url.set("https://github.com/tinfoilsh/tinfoil-kt")
+                    url.set("https://github.com/tinfoilsh/tinfoil-kotlin")
                     licenses {
                         license {
                             name.set("Apache-2.0")
-                            url.set("https://github.com/tinfoilsh/tinfoil-kt/blob/main/LICENSE")
+                            url.set("https://github.com/tinfoilsh/tinfoil-kotlin/blob/main/LICENSE")
                         }
                     }
-                    scm { url.set("https://github.com/tinfoilsh/tinfoil-kt") }
+                    scm { url.set("https://github.com/tinfoilsh/tinfoil-kotlin") }
                 }
             }
         }
