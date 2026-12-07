@@ -735,6 +735,34 @@ class EnclaveHttpClientTest {
     }
 
     @Test
+    fun aLinkageErrorDuringVerificationIsAConfigurationErrorThatKeepsItsCause() = test {
+        val linkage = AbstractMethodError("a dependency that is older than the one that the SDK was built against")
+        enclave.verifier.verify = { _, _, _ -> throw linkage }
+        val results = CopyOnWriteArrayList<VerificationAttempt>()
+
+        val error = assertFailsWith<ConfigurationException> {
+            enclave.client(onVerificationAttempt = { _, result -> results += result })
+        }
+
+        assertSame(linkage, error.cause)
+        assertTrue(error.detail.contains("AbstractMethodError"), error.detail)
+        assertEquals(1, enclave.fetches, "an incompatible build is not retried")
+        awaitUntil { results.size == 1 }
+        assertSame(error, results.single().error)
+    }
+
+    @Test
+    fun anotherErrorDuringVerificationIsTheCauseOfTheFailureThatTheCallerGets() = test {
+        val thrown = NotImplementedError("a part of the verification that cannot run")
+        enclave.verifier.verify = { _, _, _ -> throw thrown }
+
+        val error = assertFailsWith<AttestationException> { enclave.client() }
+
+        assertSame(thrown, error.cause)
+        assertEquals("the verification did not complete", error.detail)
+    }
+
+    @Test
     fun aRejectionOnceTheLastVerificationHasExpiredStopsRequests() = test {
         val accept = AtomicInteger(1)
         val client = enclave.client(
