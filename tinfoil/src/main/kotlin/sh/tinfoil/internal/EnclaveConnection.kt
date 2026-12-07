@@ -374,6 +374,11 @@ internal class EnclaveConnection(
             var failure: TinfoilException? = AttestationException("the verification did not complete")
             try {
                 failure = runRefresh(given, attempts)
+            } catch (e: Throwable) {
+                // An Error, such as an OutOfMemoryError, keeps propagating,
+                // but the waiters are told what ended the verification.
+                failure = AttestationException("the verification did not complete", cause = e)
+                throw e
             } finally {
                 synchronized(lock) {
                     if (refresh === starting) {
@@ -471,6 +476,8 @@ internal class EnclaveConnection(
             throw e
         } catch (e: TinfoilException) {
             return e
+        } catch (e: LinkageError) {
+            return linkageFailure(e)
         } catch (e: Exception) {
             // Whatever went wrong, the enclave is not verified.
             return AttestationException("verification failed: ${e.message ?: e.javaClass.simpleName}", cause = e)
@@ -481,6 +488,8 @@ internal class EnclaveConnection(
             protocol.bind(facts)
         } catch (e: TinfoilException) {
             return e
+        } catch (e: LinkageError) {
+            return linkageFailure(e)
         }
         var replaced: BoundTransport? = null
         val failure = synchronized(lock) {
@@ -507,6 +516,21 @@ internal class EnclaveConnection(
         replaced?.retire()
         return null
     }
+
+    /**
+     * A [LinkageError], such as an `AbstractMethodError` or an
+     * `UnsatisfiedLinkError`, means that a class, a method or a native
+     * library that the SDK was built against is missing or incompatible at
+     * run time, usually because the app resolved one of the SDK's
+     * dependencies to an older version. That is the app's build to fix, not
+     * the enclave's fault, and trying again cannot help.
+     */
+    private fun linkageFailure(e: LinkageError): ConfigurationException =
+        ConfigurationException(
+            "verification failed: a class or library that the SDK needs is missing or incompatible " +
+                "(${e.javaClass.simpleName}); check the versions of the SDK's dependencies in the app's build",
+            cause = e,
+        )
 
     /**
      * Tells the observer of one attempt's outcome. It only watches:

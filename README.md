@@ -34,6 +34,14 @@ dependencies {
 
 Both need Android 8.0 (API level 26) or later.
 
+`tinfoil` needs the kotlinx-serialization runtime that it declares,
+currently 1.9.0, or a later one. A build that resolves an older version
+succeeds, but the SDK then fails at run time, typically when it first
+verifies an enclave, with a `ConfigurationException` whose cause is a
+`LinkageError`. This can happen in an instrumented test that depends on
+`tinfoil` when the app itself does not: the Android Gradle plugin resolves
+the test's dependencies to the app's versions.
+
 JitPack builds an artifact for any GitHub repository that it is asked for,
 so the app's build should use that repository for these artifacts and for the
 [EHBP client](https://github.com/tinfoilsh/encrypted-http-body-protocol)
