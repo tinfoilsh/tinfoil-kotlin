@@ -225,7 +225,8 @@ internal class EhbpTransport(
         .dispatcher(dispatcher)
         .connectionPool(connections.pool)
         // One or the other, never a choice: cleartext only for a base URL
-        // on a loopback host, and then nothing else.
+        // on a loopback host, and then nothing else. A client with a pin
+        // offers TLS 1.3 alone instead (pinnedTo).
         .connectionSpecs(listOf(if (cleartext) ConnectionSpec.CLEARTEXT else ConnectionSpec.MODERN_TLS))
         // A redirect or an authentication challenge is never acted on.
         // The sealing client turns redirects off as well, and fails a

@@ -32,6 +32,7 @@ import sh.tinfoil.internal.transport.EhbpSealing
 import sh.tinfoil.internal.transport.HttpSettings
 import sh.tinfoil.internal.transport.Origin
 import sh.tinfoil.internal.transport.PinnedTls
+import sh.tinfoil.internal.transport.PinnedTlsSupport
 import sh.tinfoil.internal.transport.RecoverableCall
 import sh.tinfoil.internal.transport.SettledBody
 import sh.tinfoil.internal.transport.TransportProtocol
@@ -599,6 +600,17 @@ internal class EnclaveConnection(
                 retryDelay = internals.retryDelay,
             )
             attestor.checkOptions(enclave, pin)
+            // Transport.Tls pins every connection. With Transport.Ehbp,
+            // bodies are sealed to the enclave whatever host the connection
+            // reaches; headers are not. A host that the caller named is
+            // trusted with them. One that was only proposed has to show the
+            // attested TLS key first, as it does with Transport.Tls.
+            // A pinned connection needs TLS 1.3, so a TLS stack without it
+            // is refused here, before any I/O.
+            val pinned = transport == Transport.Tls || (proposed && !proxied)
+            if (pinned) {
+                PinnedTlsSupport.check(internals.http)
+            }
 
             return EnclaveConnection(
                 enclave = enclave,
@@ -613,12 +625,7 @@ internal class EnclaveConnection(
                         // A proxy is told which enclave the client verified,
                         // as the caller named it.
                         enclaveUrl = if (proxied) "https://$enclave" else null,
-                        // Bodies are sealed to the enclave whatever host
-                        // the connection reaches; headers are not. A host
-                        // that the caller named is trusted with them. One
-                        // that was only proposed has to show the attested
-                        // TLS key first, as it does with Transport.Tls.
-                        pinned = proposed && !proxied,
+                        pinned = pinned,
                         local = Urls.isLoopback(base ?: enclaveUrl),
                         settings = internals.http,
                     )

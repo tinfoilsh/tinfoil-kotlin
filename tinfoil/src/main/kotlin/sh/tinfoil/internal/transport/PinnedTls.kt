@@ -11,6 +11,7 @@ import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.TlsVersion
 import okhttp3.internal.tls.OkHostnameVerifier
 import sh.tinfoil.AttestationException
 import sh.tinfoil.ConfigurationException
@@ -19,6 +20,7 @@ import sh.tinfoil.VerifiedFacts
 import java.io.IOException
 import java.net.ProtocolException
 import java.net.Proxy
+import java.security.GeneralSecurityException
 import java.security.MessageDigest
 import java.security.cert.Certificate
 import java.security.cert.CertificateException
@@ -26,10 +28,12 @@ import java.util.Collections
 import java.util.WeakHashMap
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.HostnameVerifier
+import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLPeerUnverifiedException
 import javax.net.ssl.SSLSession
+import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.X509TrustManager
 
@@ -199,8 +203,7 @@ internal class PinnedTlsTransport(
     private val client: OkHttpClient = OkHttpClient.Builder()
         .dispatcher(dispatcher)
         .connectionPool(connections.pool)
-        // No cleartext, whatever the request's scheme.
-        .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS))
+        // TLS 1.3 and no cleartext, whatever the request's scheme.
         .pinnedTo(pin)
         .eventListener(CallTracker())
         .addInterceptor { chain -> connections.endingWithBody(chain.proceed(chain.request()), chain.call()) }
@@ -266,12 +269,75 @@ internal class PinnedTlsTransport(
  * Holds every connection of the client that is being built to [pin]: a
  * connection is accepted only if its leaf certificate carries the pinned
  * key, and each request is written only to a connection that does. See
- * [PinnedTlsTransport] for when the key is checked.
+ * [PinnedTlsTransport] for when the key is checked. Every connection is
+ * also TLS 1.3, and nothing else: see [PinnedTlsSupport].
  */
 internal fun OkHttpClient.Builder.pinnedTo(pin: LeafKeyPin): OkHttpClient.Builder =
-    hostnameVerifier(PinningHostnameVerifier(pin))
+    connectionSpecs(listOf(PinnedTlsSupport.CONNECTION_SPEC))
+        .hostnameVerifier(PinningHostnameVerifier(pin))
         .addInterceptor(MismatchReporter)
         .addNetworkInterceptor(RequestPinCheck(pin))
+
+/**
+ * The TLS of a connection that is pinned to an attested key: TLS 1.3 only.
+ *
+ * The HTTP client offers TLS 1.3 alone on such a connection, so a server
+ * that does not accept it fails the handshake, before any of a request is
+ * written. That is a failure to connect, like any other: it is not a
+ * [pinRejection], so the enclave is not verified again for it. Nothing that
+ * the process sets for every connection, such as the protocols that its
+ * TLS stack enables by default, can add an earlier version: it can only
+ * leave no version to offer, and then no connection is made.
+ *
+ * The key exchange groups that the connection offers are the TLS stack's
+ * own. Android's TLS stack has no setting for them, so they are neither
+ * restricted to hybrid post-quantum groups nor stripped of the hybrid
+ * groups that the stack offers by default: a server that accepts only a
+ * classical group, such as X25519, is accepted.
+ *
+ * Every other connection that the SDK opens, such as the fetch of an
+ * attestation document or a connection to a proxy, keeps the HTTP client's
+ * default TLS settings, which also accept TLS 1.2.
+ */
+internal object PinnedTlsSupport {
+    private const val TLS_1_3 = "TLSv1.3"
+
+    /** The only connection spec of a client that is [pinnedTo] a key. */
+    val CONNECTION_SPEC: ConnectionSpec = ConnectionSpec.Builder(ConnectionSpec.MODERN_TLS)
+        .tlsVersions(TlsVersion.TLS_1_3)
+        .build()
+
+    /**
+     * Refuses to make a client whose connections would be pinned on a TLS
+     * stack that does not enable TLS 1.3, such as Android's before API level
+     * 29, where every such connection would fail. It reads the protocols
+     * that a new socket enables, which is what the HTTP client checks
+     * before each handshake, and opens no connection.
+     *
+     * @throws ConfigurationException if TLS 1.3 is not enabled.
+     */
+    @Throws(ConfigurationException::class)
+    fun check(settings: HttpSettings) {
+        val enabled = try {
+            val factory = settings.trust?.socketFactory ?: SSLContext.getDefault().socketFactory
+            val socket = factory.createSocket() as? SSLSocket ?: return
+            socket.use { it.enabledProtocols.toList() }
+        } catch (_: IOException) {
+            // The stack cannot say. The connection spec still refuses
+            // anything but TLS 1.3 when a connection is made.
+            return
+        } catch (_: GeneralSecurityException) {
+            return
+        }
+        if (TLS_1_3 !in enabled) {
+            throw ConfigurationException(
+                "Transport.Tls, and a router client's direct connections with Transport.Ehbp, need TLS 1.3, " +
+                    "which this device's TLS stack does not enable (Android's does from API level 29); " +
+                    "use Transport.Ehbp, with a proxy URL for a router client",
+            )
+        }
+    }
+}
 
 /**
  * Why [failure], of a call on a client that is [pinnedTo] a key, means that

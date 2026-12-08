@@ -11,6 +11,12 @@ public sealed interface Transport {
      * endorses. It protects the whole request and response, and needs a
      * direct connection to the enclave, so it takes no URL: requests go to
      * the enclave's own HTTPS origin.
+     *
+     * Its connections use TLS 1.3 and nothing earlier, which Android has
+     * from API level 29: on an earlier version, a client with this
+     * transport is refused with a [ConfigurationException] when it is
+     * created. The key exchange groups are those that the device's TLS
+     * stack offers by default, which Android does not let an app restrict.
      */
     public data object Tls : Transport
 
@@ -26,7 +32,8 @@ public sealed interface Transport {
      * connection, and are not pinned to the enclave's key, so the host that
      * requests are sent to is trusted with all of that. A router client's
      * direct connections, to a host that the client chose by itself, are
-     * pinned to the attested key in this mode too. Protocol upgrades, such
+     * pinned to the attested key in this mode too, and need TLS 1.3 as
+     * with [Tls]. Protocol upgrades, such
      * as WebSockets, and `CONNECT` tunnels are refused, because nothing
      * after the handshake would be sealed.
      */

@@ -67,6 +67,34 @@ Requests to a proxy carry `X-Tinfoil-Enclave-Url: https://<enclave>`, which
 tells the proxy where to forward them. See `EnclaveHttpClient.execute` for
 the full rules.
 
+## TLS version and key exchange
+
+A connection that is pinned to an attested TLS key, which is every
+connection with `Transport.Tls` and a router client's direct connections
+with `Transport.Ehbp`, offers TLS 1.3 and nothing earlier. A server that
+does not accept TLS 1.3 fails the handshake, before any of a request is
+written, and the request fails with the `IOException` of a connection that
+could not be made; the enclave is not verified again.
+
+Android's TLS stack has TLS 1.3 from Android 10 (API level 29). On an
+earlier version, a client whose connections would be pinned is refused
+with a `ConfigurationException` when it is created, before anything is
+contacted, rather than with a connection that falls back to TLS 1.2. Use
+`Transport.Ehbp` there: an enclave client's connections, and a router
+client's through a proxy, are not pinned.
+
+The key exchange groups that a pinned connection offers are those that
+Android's TLS stack offers by default, because Android has no setting for
+them. The SDK does not restrict them to hybrid post-quantum groups, such as
+`X25519MLKEM768`, and does not remove any that the stack offers: a server
+that accepts only a classical group, such as `X25519`, is accepted, and a
+connection uses a hybrid group only where the device's TLS stack offers one.
+
+Every other connection, such as the fetch of an attestation document, one
+to a proxy or an unpinned connection with `Transport.Ehbp`, keeps the TLS
+settings of the HTTP client, which accept TLS 1.2 as well. These carry
+public data that is verified by signature, or bodies that EHBP seals.
+
 ## Relays
 
 By default, a client fetches each attestation document directly from the

@@ -5,6 +5,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import okhttp3.Request
+import okhttp3.TlsVersion
 import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.runner.RunWith
@@ -82,7 +83,7 @@ class EnclaveHttpClientLiveTest {
             val body = client.execute(models).use { response ->
                 assertEquals(200, response.code)
                 // The platform checked the chain, and the leaf's key is the attested one.
-                assertNotNull(response.handshake)
+                assertEquals(TlsVersion.TLS_1_3, assertNotNull(response.handshake).tlsVersion)
                 response.body!!.string()
             }
             assertTrue(body.contains("\"data\""), body.take(200))

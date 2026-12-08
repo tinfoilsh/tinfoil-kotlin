@@ -32,7 +32,10 @@ dependencies {
   requests, or brings another API client that takes an OkHttp
   `Call.Factory`: it has no dependency on the OpenAI SDK.
 
-Both need Android 8.0 (API level 26) or later.
+Both need Android 8.0 (API level 26) or later. `Transport.Tls`, the default,
+needs TLS 1.3, which Android has from Android 10 (API level 29); on an
+earlier version, use `Transport.Ehbp`. See
+[TLS version and key exchange](docs/transports.md#tls-version-and-key-exchange).
 
 `tinfoil` needs the kotlinx-serialization runtime that it declares,
 currently 1.9.0, or a later one. A build that resolves an older version

@@ -2,12 +2,14 @@ package sh.tinfoil.internal.transport
 
 import kotlinx.coroutines.runBlocking
 import okhttp3.Request
+import okhttp3.TlsVersion
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.SocketPolicy
 import sh.tinfoil.AttestationException
 import sh.tinfoil.ConfigurationException
 import sh.tinfoil.TransportMode
+import sh.tinfoil.testing.TLS_1_2_ONLY
 import sh.tinfoil.testing.TestAuthority
 import sh.tinfoil.testing.awaitUntil
 import sh.tinfoil.testing.fingerprint
@@ -93,6 +95,32 @@ class PinnedTlsTest {
             transport.newCall(Request.Builder().url("http://localhost:${plain.port}/").build()).await()
         }
         assertEquals(0, plain.requestCount)
+    }
+
+    @Test
+    fun aPinnedConnectionOffersTls13Alone() = runBlocking<Unit> {
+        val tls12 = httpsServer(certificate, protocols = TLS_1_2_ONLY).also { servers += it }
+        val transport = bind(certificate.fingerprint)
+
+        val failure = assertFailsWith<IOException> { transport.newCall(tls12.get()).await() }
+
+        assertNull(transport.keyRejection(failure), "not a key that the server lacks: $failure")
+        assertEquals(0, tls12.requestCount)
+
+        val tls13 = server()
+        tls13.enqueue(MockResponse())
+        transport.newCall(tls13.get()).await().use { assertEquals(TlsVersion.TLS_1_3, it.handshake?.tlsVersion) }
+    }
+
+    @Test
+    fun aTlsStackThatDoesNotEnableTls13CannotPin() {
+        assertFailsWith<ConfigurationException> {
+            PinnedTlsSupport.check(HttpSettings(authority.trustEnabling("TLSv1.2")))
+        }
+        PinnedTlsSupport.check(HttpSettings(authority.trust))
+        PinnedTlsSupport.check(HttpSettings(authority.trustEnabling("TLSv1.3")))
+        // The platform's own.
+        PinnedTlsSupport.check(HttpSettings())
     }
 
     @Test
