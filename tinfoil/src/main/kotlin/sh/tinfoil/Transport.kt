@@ -12,11 +12,11 @@ public sealed interface Transport {
      * direct connection to the enclave, so it takes no URL: requests go to
      * the enclave's own HTTPS origin.
      *
-     * Its connections use TLS 1.3 and nothing earlier, which Android has
-     * from API level 29: on an earlier version, a client with this
+     * Its connections use TLS 1.3 and nothing earlier: a client with this
      * transport is refused with a [ConfigurationException] when it is
-     * created. The key exchange groups are those that the device's TLS
-     * stack offers by default, which Android does not let an app restrict.
+     * created if the app's default TLS stack does not enable TLS 1.3. The
+     * key exchange groups are those that the device's TLS stack offers by
+     * default, which Android does not let an app restrict.
      */
     public data object Tls : Transport
 

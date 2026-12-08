@@ -77,12 +77,13 @@ written, and the request fails with a `NetworkException` whose cause is the
 HTTP client's failure. The enclave is not verified again for it, as it is
 when its certificate does not carry the attested key.
 
-Android's TLS stack has TLS 1.3 from Android 10 (API level 29). On an
-earlier version, a client whose connections would be pinned is refused
-with a `ConfigurationException` when it is created, before anything is
-contacted, rather than with a connection that falls back to TLS 1.2. Use
-`Transport.Ehbp` there: an enclave client's connections, and a router
-client's through a proxy, are not pinned.
+Android's TLS stack has TLS 1.3 from Android 10 (API level 29), which is
+why the SDK needs that version. Should the app's default TLS stack still
+not enable TLS 1.3, as with a security provider without it that the app
+installed ahead of the platform's, a client whose connections would be
+pinned is refused with a `ConfigurationException` when it is created,
+before anything is contacted, rather than with a connection that falls back
+to TLS 1.2.
 
 The key exchange groups that a pinned connection offers are those that
 Android's TLS stack offers by default, because Android has no setting for

@@ -56,7 +56,9 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        minSdk = 26
+        // Android 10, the first whose TLS stack has TLS 1.3, which every
+        // connection that is pinned to an attested key uses.
+        minSdk = 29
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

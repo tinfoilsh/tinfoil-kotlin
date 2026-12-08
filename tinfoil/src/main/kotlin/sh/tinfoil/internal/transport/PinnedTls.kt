@@ -312,8 +312,10 @@ internal object PinnedTlsSupport {
 
     /**
      * Refuses to make a client whose connections would be pinned on a TLS
-     * stack that does not enable TLS 1.3, such as Android's before API level
-     * 29, where every such connection would fail. It reads the protocols
+     * stack that does not enable TLS 1.3, where every such connection would
+     * fail. Android's own stack has it on every version that the SDK
+     * supports, but an app can install a security provider without it ahead
+     * of the platform's. It reads the protocols
      * that a new socket enables, which is what the HTTP client checks
      * before each handshake, and opens no connection.
      *
@@ -335,8 +337,7 @@ internal object PinnedTlsSupport {
         if (TLS_1_3 !in enabled) {
             throw ConfigurationException(
                 "Transport.Tls, and a router client's direct connections with Transport.Ehbp, need TLS 1.3, " +
-                    "which this device's TLS stack does not enable (Android's does from API level 29); " +
-                    "use Transport.Ehbp, with a proxy URL for a router client",
+                    "which the default TLS stack does not enable; check the security providers that the app installs",
             )
         }
     }

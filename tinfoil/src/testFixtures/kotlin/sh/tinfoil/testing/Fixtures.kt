@@ -93,8 +93,8 @@ public class TestAuthority {
         .let { TlsTrust(it.sslSocketFactory(), it.trustManager) }
 
     /**
-     * [trust], from a TLS stack that enables only [protocols], such as
-     * Android's before API level 29, which has no TLS 1.3.
+     * [trust], from a TLS stack that enables only [protocols], such as one
+     * that a security provider without TLS 1.3 makes.
      */
     internal fun trustEnabling(vararg protocols: String): TlsTrust =
         TlsTrust(ProtocolLimitingSocketFactory(trust.socketFactory, protocols.toList()), trust.trustManager)
