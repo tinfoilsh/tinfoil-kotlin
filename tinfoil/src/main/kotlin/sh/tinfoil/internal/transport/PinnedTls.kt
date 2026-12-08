@@ -236,6 +236,8 @@ internal class PinnedTlsTransport(
 
     override fun keyRejection(failure: IOException): String? = pinRejection(failure)
 
+    override fun handshakeFailure(failure: IOException): String? = pinnedHandshakeFailure(failure)
+
     // The call is tracked like any other, so closing the client ends it.
     override suspend fun probe(url: HttpUrl) = client.probePin(url, calls::add)
 
@@ -283,7 +285,8 @@ internal fun OkHttpClient.Builder.pinnedTo(pin: LeafKeyPin): OkHttpClient.Builde
  *
  * The HTTP client offers TLS 1.3 alone on such a connection, so a server
  * that does not accept it fails the handshake, before any of a request is
- * written. That is a failure to connect, like any other: it is not a
+ * written. The request then fails with a `NetworkException`, whose cause
+ * is the HTTP client's failure ([pinnedHandshakeFailure]). It is not a
  * [pinRejection], so the enclave is not verified again for it. Nothing that
  * the process sets for every connection, such as the protocols that its
  * TLS stack enables by default, can add an earlier version: it can only
@@ -363,6 +366,31 @@ internal fun pinRejection(failure: IOException): String? {
 }
 
 /**
+ * Why [failure], of a call on a client that is [pinnedTo] a key, means that
+ * a TLS handshake failed for another reason than the certificate, which
+ * [pinRejection] covers: such as a server that accepts neither TLS 1.3 nor
+ * a key exchange group that the client offers. It is found among the
+ * failure's causes, or among the failures of the other addresses of the
+ * host that the HTTP client tried, which it keeps as suppressed exceptions
+ * of the one that it reports, itself possibly the cause of a copy that
+ * coroutines made of it. Null for any other failure, a connection that
+ * was closed or reset during the handshake included: that is the network's
+ * failure, not the handshake's.
+ */
+internal fun pinnedHandshakeFailure(failure: IOException): String? {
+    if (pinRejection(failure) != null) {
+        return null
+    }
+    fun causes(e: Throwable) = generateSequence(e) { it.cause }.take(MAX_CAUSE_DEPTH)
+    val handshake = causes(failure)
+        .flatMap { sequenceOf(it) + it.suppressed.asSequence().flatMap(::causes) }
+        .firstOrNull { it is SSLHandshakeException && !it.hasCause<CertificateException>() && !it.endedByTheNetwork() }
+        ?: return null
+    return "the TLS handshake with the enclave failed (a pinned connection offers TLS 1.3 alone): " +
+        (handshake.message ?: handshake.javaClass.simpleName)
+}
+
+/**
  * Opens a connection to [url]'s host with this client, which is [pinnedTo]
  * a key, and gives it up once the connection has passed every check that a
  * request's connection passes and before any of a request is written to it.
@@ -408,6 +436,10 @@ private inline fun <reified T : Throwable> Throwable.hasCause(): Boolean {
     }
     return false
 }
+
+/** Whether this failed because the connection under it did, such as when the peer closed it. */
+private fun Throwable.endedByTheNetwork(): Boolean =
+    generateSequence(cause) { it.cause }.take(MAX_CAUSE_DEPTH).any { it is IOException && it !is SSLException }
 
 /** A connection whose leaf certificate does not carry the pinned key. */
 private class PinMismatchException(cause: Throwable? = null) :

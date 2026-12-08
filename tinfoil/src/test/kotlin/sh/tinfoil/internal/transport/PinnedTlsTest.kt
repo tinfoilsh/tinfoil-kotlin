@@ -17,9 +17,13 @@ import sh.tinfoil.testing.httpsServer
 import sh.tinfoil.testing.serverHandshake
 import sh.tinfoil.testing.verification
 import java.io.IOException
+import java.net.ConnectException
 import java.net.Proxy
+import java.net.SocketTimeoutException
+import java.security.cert.CertificateException
 import java.time.Instant
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLHandshakeException
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -105,6 +109,7 @@ class PinnedTlsTest {
         val failure = assertFailsWith<IOException> { transport.newCall(tls12.get()).await() }
 
         assertNull(transport.keyRejection(failure), "not a key that the server lacks: $failure")
+        assertNotNull(transport.handshakeFailure(failure), "$failure")
         assertEquals(0, tls12.requestCount)
 
         val tls13 = server()
@@ -131,6 +136,7 @@ class PinnedTlsTest {
 
         val mismatch = assertFailsWith<IOException> { wrong.newCall(server.get()).await() }
         assertNotNull(wrong.keyRejection(mismatch))
+        assertNull(wrong.handshakeFailure(mismatch), "a key rejection, and nothing else")
         assertTrue(wrong.keyRejection(mismatch)!!.contains("does not carry the attested TLS key"))
         assertEquals(0, server.requestCount)
 
@@ -138,6 +144,16 @@ class PinnedTlsTest {
         server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AT_START))
         val dropped = assertFailsWith<IOException> { right.newCall(server.get()).await() }
         assertNull(right.keyRejection(dropped), "$dropped")
+        assertNull(right.handshakeFailure(dropped), "$dropped")
+        assertNull(right.handshakeFailure(ConnectException("refused")))
+        assertNull(right.handshakeFailure(SocketTimeoutException("timeout")))
+        val closed = SSLHandshakeException("Remote host terminated the handshake").apply { initCause(java.io.EOFException()) }
+        assertNull(right.handshakeFailure(closed), "a connection that the network ended")
+        val untrusted = SSLHandshakeException("untrusted").apply { initCause(CertificateException()) }
+        assertNull(right.handshakeFailure(untrusted), "a certificate failure is a key rejection")
+        assertNotNull(right.handshakeFailure(SSLHandshakeException("no protocol in common")))
+        val onAnotherAddress = ConnectException("refused").apply { addSuppressed(SSLHandshakeException("protocol_version")) }
+        assertNotNull(right.handshakeFailure(onAnotherAddress), "the failure of another address of the host")
         assertNull(right.keyRejection(IOException("Canceled")))
         assertNull(right.keyRejection(javax.net.ssl.SSLHandshakeException("no protocol in common")))
         assertNull(right.keyRejection(java.net.ConnectException("refused")))

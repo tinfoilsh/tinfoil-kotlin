@@ -246,7 +246,10 @@ internal class EnclaveConnection(
             try {
                 return call.await()
             } catch (e: IOException) {
-                val reason = state.transport.keyRejection(e) ?: throw e
+                val reason = state.transport.keyRejection(e)
+                    ?: throw state.transport.handshakeFailure(e)
+                        ?.let { NetworkException("connecting to $enclave: $it", cause = e) }
+                        ?: e
                 // The verification that the request was sent under is the
                 // one that failed, whichever is current by now.
                 synchronized(lock) { state.withdrawn = true }

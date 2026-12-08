@@ -73,8 +73,9 @@ A connection that is pinned to an attested TLS key, which is every
 connection with `Transport.Tls` and a router client's direct connections
 with `Transport.Ehbp`, offers TLS 1.3 and nothing earlier. A server that
 does not accept TLS 1.3 fails the handshake, before any of a request is
-written, and the request fails with the `IOException` of a connection that
-could not be made; the enclave is not verified again.
+written, and the request fails with a `NetworkException` whose cause is the
+HTTP client's failure. The enclave is not verified again for it, as it is
+when its certificate does not carry the attested key.
 
 Android's TLS stack has TLS 1.3 from Android 10 (API level 29). On an
 earlier version, a client whose connections would be pinned is refused

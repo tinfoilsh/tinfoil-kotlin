@@ -430,7 +430,7 @@ class EnclaveHttpClientTest {
     }
 
     @Test
-    fun anEnclaveWithoutTls13FailsLikeAnyConnectionAndIsSentNothing() = test {
+    fun anEnclaveWithoutTls13IsANetworkFailureAndIsSentNothing() = test {
         // The attestation document comes over TLS 1.2: only the pinned
         // connection needs TLS 1.3.
         enclave.close()
@@ -438,9 +438,12 @@ class EnclaveHttpClientTest {
         val client = enclave.client()
         enclave.server.enqueue(ok())
 
-        val error = assertFailsWith<IOException> { client.execute(enclave.get()).close() }
+        val error = assertFailsWith<NetworkException> { client.execute(enclave.get()).close() }
+        val blocking = assertFailsWith<NetworkException> { client.newCall(enclave.get()).execute().close() }
 
-        assertNull(error.tinfoilException, "a failure of the connection, not of the enclave: $error")
+        assertTrue(error.detail.contains("TLS handshake"), error.detail)
+        assertNotNull(error.cause, "the HTTP client's failure")
+        assertNotNull(blocking.cause)
         assertEquals(1, enclave.fetches, "not verified again")
         assertEquals(0, enclave.server.requestCount)
     }

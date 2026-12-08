@@ -267,6 +267,8 @@ internal class EhbpTransport(
         else -> null
     }
 
+    override fun handshakeFailure(failure: IOException): String? = pin?.let { pinnedHandshakeFailure(failure) }
+
     override suspend fun probe(url: HttpUrl) {
         if (pin == null) {
             return

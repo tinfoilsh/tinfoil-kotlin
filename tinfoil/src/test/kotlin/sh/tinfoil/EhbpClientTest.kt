@@ -220,8 +220,8 @@ class EhbpClientTest {
 
             // One that the client chose itself is pinned, so it needs TLS 1.3.
             val router = tls12.router(transport = Transport.Ehbp())
-            val error = assertFailsWith<IOException> { router.execute(router.post("""{"a":1}""")).close() }
-            assertNull(error.tinfoilException, "a failure of the connection, not of the enclave: $error")
+            val error = assertFailsWith<NetworkException> { router.execute(router.post("""{"a":1}""")).close() }
+            assertTrue(error.detail.contains("TLS handshake"), error.detail)
             assertEquals(sent, tls12.server.requestCount)
             assertEquals(1, atTls12.received.size, "only the direct client's request arrived")
         } finally {

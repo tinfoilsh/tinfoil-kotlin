@@ -69,6 +69,14 @@ internal interface BoundTransport {
     fun keyRejection(failure: IOException): String?
 
     /**
+     * Why [failure], which is not a [keyRejection], means that a connection
+     * that is pinned to the attested key failed its TLS handshake, such as
+     * with a server that does not accept TLS 1.3; or null for any other
+     * failure, and for every failure of a connection that is not pinned.
+     */
+    fun handshakeFailure(failure: IOException): String?
+
+    /**
      * Opens a connection to [url]'s host as a request would, and closes it
      * without writing any of a request to it. A transport that pins its
      * connections to an attested key thereby finds out whether the host

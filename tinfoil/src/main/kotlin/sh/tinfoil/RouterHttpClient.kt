@@ -163,7 +163,9 @@ public class RouterHttpClient private constructor(
      *
      * @throws ConfigurationException for a request that is refused.
      * @throws NetworkException if the router has to be verified again and
-     *   its attestation document cannot be fetched.
+     *   its attestation document cannot be fetched, or if the TLS handshake
+     *   of a pinned connection fails, such as with a server that does not
+     *   accept TLS 1.3.
      * @throws AttestationException if the router is not to be trusted, or
      *   does not hold the verified key.
      * @throws IOException for any other failure to exchange the request,
