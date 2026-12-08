@@ -14,6 +14,7 @@ import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okhttp3.TlsVersion
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.RecordedRequest
@@ -21,6 +22,7 @@ import okio.BufferedSink
 import sh.tinfoil.internal.verification.AttestationVerifier
 import sh.tinfoil.internal.verification.VerifierOptions
 import sh.tinfoil.testing.RawTlsServer
+import sh.tinfoil.testing.TLS_1_2_ONLY
 import sh.tinfoil.testing.TestEnclave
 import sh.tinfoil.testing.awaitUntil
 import sh.tinfoil.testing.facts
@@ -418,6 +420,43 @@ class EnclaveHttpClientTest {
     }
 
     // Connections.
+
+    @Test
+    fun aPinnedConnectionIsTls13() = test {
+        val client = enclave.client()
+        enclave.server.enqueue(ok())
+
+        client.execute(enclave.get()).use { assertEquals(TlsVersion.TLS_1_3, it.handshake?.tlsVersion) }
+    }
+
+    @Test
+    fun anEnclaveWithoutTls13IsANetworkFailureAndIsSentNothing() = test {
+        // The attestation document comes over TLS 1.2: only the pinned
+        // connection needs TLS 1.3.
+        enclave.close()
+        enclave = TestEnclave(protocols = TLS_1_2_ONLY)
+        val client = enclave.client()
+        enclave.server.enqueue(ok())
+
+        val error = assertFailsWith<NetworkException> { client.execute(enclave.get()).close() }
+        val blocking = assertFailsWith<NetworkException> { client.newCall(enclave.get()).execute().close() }
+
+        assertTrue(error.detail.contains("TLS handshake"), error.detail)
+        assertNotNull(error.cause, "the HTTP client's failure")
+        assertNotNull(blocking.cause)
+        assertEquals(1, enclave.fetches, "not verified again")
+        assertEquals(0, enclave.server.requestCount)
+    }
+
+    @Test
+    fun aTlsStackWithoutTls13CannotMakeAClient() = test {
+        val withoutTls13 = enclave.internals(trust = enclave.authority.trustEnabling("TLSv1.2"))
+
+        val error = assertFailsWith<ConfigurationException> { enclave.client(internals = withoutTls13) }
+
+        assertTrue(error.detail.contains("TLS 1.3"), error.detail)
+        assertNothingWasSent()
+    }
 
     @Test
     fun sequentialRequestsReuseOneConnection() = test {

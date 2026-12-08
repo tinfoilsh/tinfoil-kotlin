@@ -31,6 +31,7 @@ import sh.tinfoil.testing.RESPONSE_NONCE_HEADER
 import sh.tinfoil.testing.RawTlsServer
 import sh.tinfoil.testing.SealingDispatcher
 import sh.tinfoil.testing.SealingKey
+import sh.tinfoil.testing.TLS_1_2_ONLY
 import sh.tinfoil.testing.TestEnclave
 import sh.tinfoil.testing.awaitUntil
 import sh.tinfoil.testing.containsText
@@ -95,6 +96,9 @@ class EhbpClientTest {
     private suspend fun proxied(): EnclaveHttpClient = enclave.client(transport = Transport.Ehbp(proxyUrl))
 
     private fun EnclaveHttpClient.post(body: String, path: String = "v1/echo"): Request =
+        Request.Builder().url(baseUrl.resolve(path)!!).post(body.toRequestBody(JSON)).build()
+
+    private fun RouterHttpClient.post(body: String, path: String = "v1/echo"): Request =
         Request.Builder().url(baseUrl.resolve(path)!!).post(body.toRequestBody(JSON)).build()
 
     private fun EnclaveHttpClient.get(path: String = "v1/models"): Request =
@@ -181,6 +185,47 @@ class EhbpClientTest {
             if (!request.sealed) {
                 assertEquals(0, request.wire.size, "a request that is not sealed carries no body")
             }
+        }
+    }
+
+    @Test
+    fun onlyARoutersDirectConnectionsNeedTls13() = test {
+        val withoutTls13 = enclave.authority.trustEnabling("TLSv1.2")
+
+        val refused = assertFailsWith<ConfigurationException> {
+            enclave.router(transport = Transport.Ehbp(), internals = enclave.routerInternals(trust = withoutTls13))
+        }
+        assertTrue(refused.detail.contains("TLS 1.3"), refused.detail)
+        assertNoIo()
+
+        // Neither a host that the caller named nor a proxy is pinned.
+        val direct = enclave.client(transport = Transport.Ehbp(), internals = enclave.internals(trust = withoutTls13))
+        assertEquals("ok", direct.execute(direct.post("""{"a":1}""")).text())
+        val router = enclave.router(transport = Transport.Ehbp(proxyUrl), internals = enclave.routerInternals(trust = withoutTls13))
+        assertEquals("ok", router.execute(router.post("""{"a":1}""")).text())
+    }
+
+    @Test
+    fun aRouterThatAcceptsOnlyTls12IsNotSentARequest() = test {
+        val tls12 = TestEnclave(protocols = TLS_1_2_ONLY)
+        try {
+            tls12.endorsedHpke = { key.publicKey }
+            val atTls12 = SealingDispatcher({ key })
+            tls12.server.dispatcher = atTls12
+
+            // A host that the caller named keeps the HTTP client's default TLS.
+            val direct = tls12.client(transport = Transport.Ehbp())
+            assertEquals("ok", direct.execute(direct.post("""{"a":1}""")).text())
+            val sent = tls12.server.requestCount
+
+            // One that the client chose itself is pinned, so it needs TLS 1.3.
+            val router = tls12.router(transport = Transport.Ehbp())
+            val error = assertFailsWith<NetworkException> { router.execute(router.post("""{"a":1}""")).close() }
+            assertTrue(error.detail.contains("TLS handshake"), error.detail)
+            assertEquals(sent, tls12.server.requestCount)
+            assertEquals(1, atTls12.received.size, "only the direct client's request arrived")
+        } finally {
+            tls12.close()
         }
     }
 

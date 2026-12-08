@@ -53,7 +53,9 @@ public class ConfigurationException internal constructor(
 
 /**
  * The client could not reach what it needed: a network failure, a timeout or
- * an HTTP error status while it fetched attestation material.
+ * an HTTP error status while it fetched attestation material, or a failed
+ * TLS handshake on a connection that is pinned to the attested key, such as
+ * with a server that does not accept TLS 1.3.
  */
 public class NetworkException internal constructor(
     detail: String,

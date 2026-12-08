@@ -52,7 +52,10 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.ServerSocket
+import java.net.Socket
 import javax.net.ServerSocketFactory
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 import java.time.Instant
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
@@ -88,6 +91,13 @@ public class TestAuthority {
 
     internal val trust: TlsTrust = HandshakeCertificates.Builder().addTrustedCertificate(root.certificate).build()
         .let { TlsTrust(it.sslSocketFactory(), it.trustManager) }
+
+    /**
+     * [trust], from a TLS stack that enables only [protocols], such as one
+     * that a security provider without TLS 1.3 makes.
+     */
+    internal fun trustEnabling(vararg protocols: String): TlsTrust =
+        TlsTrust(ProtocolLimitingSocketFactory(trust.socketFactory, protocols.toList()), trust.trustManager)
 }
 
 public val HeldCertificate.fingerprint: String get() = LeafKeyPin.fingerprint(certificate)
@@ -95,13 +105,47 @@ public val HeldCertificate.fingerprint: String get() = LeafKeyPin.fingerprint(ce
 public fun HeldCertificate.serverHandshake(): HandshakeCertificates =
     HandshakeCertificates.Builder().heldCertificate(this).build()
 
-/** A started HTTPS server that presents [certificate]. */
-public fun httpsServer(certificate: HeldCertificate, port: Int = 0): MockWebServer =
+/**
+ * A started HTTPS server that presents [certificate], and accepts only the
+ * TLS [protocols] when they are given.
+ */
+public fun httpsServer(certificate: HeldCertificate, port: Int = 0, protocols: List<String>? = null): MockWebServer =
     MockWebServer().apply {
         serverSocketFactory = ReusingServerSockets
-        useHttps(certificate.serverHandshake().sslSocketFactory(), false)
+        val sockets = certificate.serverHandshake().sslSocketFactory()
+        useHttps(if (protocols == null) sockets else ProtocolLimitingSocketFactory(sockets, protocols), false)
         start(port)
     }
+
+/** TLS 1.2 and nothing later, as a server that has no TLS 1.3 accepts. */
+public val TLS_1_2_ONLY: List<String> = listOf("TLSv1.2")
+
+/** Makes TLS sockets with [delegate] that enable only [protocols]. */
+private class ProtocolLimitingSocketFactory(
+    private val delegate: SSLSocketFactory,
+    private val protocols: List<String>,
+) : SSLSocketFactory() {
+    private fun Socket.limited(): Socket = apply { (this as SSLSocket).enabledProtocols = protocols.toTypedArray() }
+
+    override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
+
+    override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
+
+    override fun createSocket(): Socket = delegate.createSocket().limited()
+
+    override fun createSocket(s: Socket?, host: String?, port: Int, autoClose: Boolean): Socket =
+        delegate.createSocket(s, host, port, autoClose).limited()
+
+    override fun createSocket(host: String?, port: Int): Socket = delegate.createSocket(host, port).limited()
+
+    override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket =
+        delegate.createSocket(host, port, localHost, localPort).limited()
+
+    override fun createSocket(host: InetAddress?, port: Int): Socket = delegate.createSocket(host, port).limited()
+
+    override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket =
+        delegate.createSocket(address, port, localAddress, localPort).limited()
+}
 
 /**
  * Makes listening sockets that can be bound again at once to the address of
@@ -328,14 +372,16 @@ public class TestConnections internal constructor(private val internals: Interna
 public class TestEnclave(
     /** The certificate that the enclave's server presents first. */
     issue: (TestAuthority) -> HeldCertificate = { it.issue() },
+    /** The only TLS protocols that the enclave's server and its relay accept, when they are given. */
+    private val protocols: List<String>? = null,
 ) : AutoCloseable {
     public val authority: TestAuthority = TestAuthority()
     public val clock: TestClock = TestClock()
     public var certificate: HeldCertificate = issue(authority)
         private set
-    public var server: MockWebServer = httpsServer(certificate)
+    public var server: MockWebServer = httpsServer(certificate, protocols = protocols)
         private set
-    public val relay: MockWebServer = httpsServer(authority.issue())
+    public val relay: MockWebServer = httpsServer(authority.issue(), protocols = protocols)
     public val port: Int = server.port
     public val host: String = "localhost:$port"
     public val relayHost: String = "localhost:${relay.port}"
@@ -386,7 +432,7 @@ public class TestEnclave(
     public fun rotateKey() {
         server.shutdown()
         certificate = authority.issue()
-        server = httpsServer(certificate, port)
+        server = httpsServer(certificate, port, protocols)
     }
 
     public fun url(path: String = "/"): HttpUrl = "https://$host$path".toHttpUrl()
@@ -401,9 +447,10 @@ public class TestEnclave(
         proxy: Proxy? = null,
         retryDelay: Duration = 1.milliseconds,
         note: ((String) -> Unit)? = null,
+        trust: TlsTrust = authority.trust,
     ): Internals =
         Internals(
-            http = HttpSettings(trust = authority.trust, proxy = proxy),
+            http = HttpSettings(trust = trust, proxy = proxy),
             clock = clock,
             retryDelay = retryDelay,
             newVerifier = standInVerifiers(if (note == null) verifier else NotingVerifier(verifier, note), verifierRequests),
@@ -414,8 +461,9 @@ public class TestEnclave(
         endpoint: HttpUrl = NO_ENDPOINT,
         processSecret: UserCacheSecret.ProcessSecret = UserCacheSecret.PROCESS,
         note: ((String) -> Unit)? = null,
+        trust: TlsTrust = authority.trust,
     ): Internals = Internals(
-        http = HttpSettings(trust = authority.trust),
+        http = HttpSettings(trust = trust),
         clock = clock,
         retryDelay = 1.milliseconds,
         discovery = RouterDiscovery.Settings(endpoint = endpoint, fallback = host),
