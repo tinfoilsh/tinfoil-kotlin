@@ -42,6 +42,7 @@ import sh.tinfoil.testing.containsText
 import sh.tinfoil.testing.failingMlKemCheck
 import sh.tinfoil.testing.facts
 import sh.tinfoil.testing.fingerprint
+import sh.tinfoil.testing.lengthPrefixed
 import sh.tinfoil.testing.verification
 import java.io.IOException
 import java.io.InterruptedIOException
@@ -367,6 +368,177 @@ class EhbpClientTest {
             assertTrue(error.message!!.contains("HPKE key"), error.message)
         }
         assertEquals(0, enclave.server.requestCount)
+    }
+
+    /** Verified facts that endorse the enclave's TLS key and [items]. */
+    private fun endorsing(vararg items: CryptoMaterial): VerifiedFacts = verification(
+        enclave.certificate.fingerprint,
+        enclave.clock().plusSeconds(enclave.lifetimeSeconds),
+        cryptoMaterial = listOf(CryptoMaterial("tls", TLS_KEY_FORMAT, enclave.certificate.fingerprint)) + items,
+    )
+
+    @Test
+    fun aPostQuantumKeyIsSealedToBeforeTheHpkeKeyAndKeyDiscoveryIsNotAsked() = test {
+        // The enclave holds both keys; the client seals to the hybrid one,
+        // and key discovery, which offers the X25519 one first and then
+        // another hybrid key, is not asked.
+        val classical = SealingKey()
+        val discovered = SealingKey(hybrid = true)
+        key = SealingKey(hybrid = true)
+        enclave.verifyWith { _, _ ->
+            endorsing(
+                CryptoMaterial("hpke", HPKE_X25519_FORMAT, classical.publicKey),
+                CryptoMaterial("hpke-pq", HPKE_MLKEM768_X25519_FORMAT, key.publicKey),
+            )
+        }
+        atEnclave.answer = { received ->
+            if (received.request.path == "/.well-known/hpke-keys") {
+                MockResponse().setHeader("Content-Type", "application/ohttp-keys")
+                    .setBody(Buffer().write(classical.config).write(discovered.config))
+            } else {
+                received.reply("ok")
+            }
+        }
+        atProxy.answer = atEnclave.answer
+        for (client in listOf(direct(), proxied())) {
+            val facts = client.lastVerificationAttempt().facts!!
+            assertEquals(classical.publicKey, facts.hpkePublicKey)
+            assertEquals(HPKE_X25519_FORMAT, facts.hpkePublicKeyFormat)
+            assertEquals(key.publicKey, facts.hpkePqPublicKey)
+
+            assertEquals("ok", client.execute(client.post("""{"q":"$MARKER"}""")).text())
+        }
+
+        val received = atEnclave.received + atProxy.received
+        assertEquals(2, received.size)
+        for (request in received) {
+            assertEquals("/v1/echo", request.request.path)
+            // MLKEM768-X25519's encapsulated key is 1120 bytes.
+            assertEquals(2 * 1120, request.request.getHeader(ENCAPSULATED_KEY_HEADER)?.length)
+            assertEquals("""{"q":"$MARKER"}""", request.text)
+        }
+    }
+
+    @Test
+    fun noFailureOfARequestSealedToThePostQuantumKeyLeadsToTheHpkeKey() = test {
+        // The enclave holds both keys and answers every request sealed to
+        // the hybrid one with a failure. The request fails, and each attempt,
+        // the one after the enclave is verified again included, is sealed to
+        // the hybrid key; none is sealed to the X25519 key.
+        val classical = SealingKey()
+        key = SealingKey(hybrid = true)
+        enclave.verifyWith { _, _ ->
+            endorsing(
+                CryptoMaterial("hpke", HPKE_X25519_FORMAT, classical.publicKey),
+                CryptoMaterial("hpke-pq", HPKE_MLKEM768_X25519_FORMAT, key.publicKey),
+            )
+        }
+        val failures: Map<String, (sh.tinfoil.testing.Received) -> MockResponse> = mapOf(
+            "a key configuration problem" to { _ -> SealingDispatcher.keyConfigProblem() },
+            "a 400" to { _ -> MockResponse().setResponseCode(400).setBody("bad request") },
+            "a 500" to { received -> received.reply("failed", code = 500) },
+            "a dropped connection" to { _ -> MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST) },
+            "a response that does not open" to { received ->
+                MockResponse().setHeader(RESPONSE_NONCE_HEADER, received.respond().nonce)
+                    .setBody(Buffer().write(lengthPrefixed(ByteArray(48))))
+            },
+            "a success that is not sealed" to { _ -> MockResponse().setBody("""{"answer":"$FORGED"}""") },
+        )
+        // A response that fails EHBP's authentication is an attestation
+        // failure, as with the hpke key, and is never sent again.
+        val unauthenticated = setOf("a response that does not open", "a success that is not sealed")
+        for ((failure, answer) in failures) {
+            atProxy.received.clear()
+            atProxy.answer = answer
+            val fetchedBefore = enclave.fetches
+            val client = proxied()
+
+            // The body is read, which is where a response that does not open fails.
+            val outcome = runCatching {
+                client.execute(client.post("""{"q":"$MARKER"}""")).use { response ->
+                    response.body!!.string()
+                    response.code
+                }
+            }
+
+            assertTrue(outcome.isFailure || outcome.getOrNull() != 200, "$failure: $outcome")
+            assertTrue(atProxy.received.isNotEmpty(), failure)
+            for (received in atProxy.received) {
+                assertEquals(2 * 1120, received.request.getHeader(ENCAPSULATED_KEY_HEADER)?.length, failure)
+            }
+            if (failure in unauthenticated) {
+                assertTrue(outcome.exceptionOrNull() is AttestationException, "$failure: $outcome")
+                assertEquals(1, atProxy.received.size, failure)
+                assertEquals(fetchedBefore + 1, enclave.fetches, failure)
+            }
+            if (failure == "a key configuration problem") {
+                // The enclave was verified again, and the request sealed
+                // once more, to the hybrid key of the new verification.
+                assertEquals(fetchedBefore + 2, enclave.fetches, failure)
+                assertEquals(2, atProxy.received.size, failure)
+            }
+            client.close()
+        }
+    }
+
+    @Test
+    fun aPostQuantumKeyThatFailsTheMlKemCheckIsRefusedAndTheHpkeKeyIsNotUsedInstead() = test {
+        // The enclave holds a good X25519 key; the client does not fall
+        // back to it.
+        val failing = failingMlKemCheck(SealingKey(hybrid = true).publicKey)
+        enclave.verifyWith { _, _ ->
+            endorsing(
+                CryptoMaterial("hpke", HPKE_X25519_FORMAT, key.publicKey),
+                CryptoMaterial("hpke-pq", HPKE_MLKEM768_X25519_FORMAT, failing),
+            )
+        }
+
+        val error = assertFailsWith<AttestationException> { direct() }
+        assertTrue(error.message!!.contains("hpke-pq"), error.message)
+        assertFailsWith<AttestationException> { proxied() }
+
+        assertEquals(0, enclave.server.requestCount + proxy.requestCount)
+    }
+
+    @Test
+    fun anEnclaveWithoutAnHpkeKeyIsRefusedForSealingButNotForTls() = test {
+        // There is no key to seal to without the hpke item, even with an
+        // hpke-pq item; TLS needs neither.
+        val pq = SealingKey(hybrid = true)
+        for (items in listOf(emptyList(), listOf(CryptoMaterial("hpke-pq", HPKE_MLKEM768_X25519_FORMAT, pq.publicKey)))) {
+            enclave.verifyWith { _, _ -> endorsing(*items.toTypedArray()) }
+            for (transport in listOf(Transport.Ehbp(), Transport.Ehbp(proxyUrl))) {
+                val error = assertFailsWith<AttestationException>("$items, $transport") { enclave.client(transport = transport) }
+                assertTrue(error.message!!.contains("no HPKE key"), error.message)
+            }
+            val client = enclave.client(transport = Transport.Tls)
+            assertEquals(items, client.lastVerificationAttempt().facts!!.cryptoMaterial.drop(1))
+            client.execute(client.get()).close()
+        }
+        assertEquals(0, proxy.requestCount)
+        assertEquals(0, atEnclave.received.count { it.sealed })
+    }
+
+    @Test
+    fun aPostQuantumKeyInAnotherFormatIsRefusedWithEitherTransport() = test {
+        val hybrid = SealingKey(hybrid = true).publicKey
+        val cases = mapOf(
+            "hpke-pq in the X25519 format" to listOf(
+                CryptoMaterial("hpke", HPKE_X25519_FORMAT, key.publicKey),
+                CryptoMaterial("hpke-pq", HPKE_X25519_FORMAT, key.publicKey),
+            ),
+            "hpke-pq in an unknown format" to listOf(
+                CryptoMaterial("hpke", HPKE_X25519_FORMAT, key.publicKey),
+                CryptoMaterial("hpke-pq", "https://tinfoil.sh/key/other-hpke/v1", hybrid),
+            ),
+        )
+        for ((name, items) in cases) {
+            enclave.verifyWith { _, _ -> endorsing(*items.toTypedArray()) }
+            for (transport in listOf(Transport.Ehbp(), Transport.Ehbp(proxyUrl), Transport.Tls)) {
+                assertFailsWith<AttestationException>("$name, $transport") { enclave.client(transport = transport) }
+            }
+        }
+        assertEquals(0, enclave.server.requestCount + proxy.requestCount)
     }
 
     @Test

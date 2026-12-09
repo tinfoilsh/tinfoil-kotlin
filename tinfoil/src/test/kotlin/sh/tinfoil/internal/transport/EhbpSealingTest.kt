@@ -98,6 +98,41 @@ class EhbpSealingTest {
     }
 
     @Test
+    fun thePostQuantumKeyIsChosenWhenThereIsOneAndNeverFallsBack() {
+        val hybrid = SealingKey(hybrid = true)
+        fun facts(vararg items: CryptoMaterial) =
+            verification(authority.fingerprint, Instant.MAX, cryptoMaterial = listOf(*items))
+        val hpke = CryptoMaterial("hpke", HPKE_X25519_FORMAT, key.publicKey)
+        val pq = CryptoMaterial("hpke-pq", HPKE_MLKEM768_X25519_FORMAT, hybrid.publicKey)
+
+        val both = EhbpSealing.sealingKeyOf(facts(hpke, pq))
+        assertEquals(KemIdMlkem768X25519, both.kem())
+        assertEquals(hybrid.publicKey, both.marshalPublicKeyHex())
+        val hpkeOnly = EhbpSealing.sealingKeyOf(facts(hpke))
+        assertEquals(KemId, hpkeOnly.kem())
+        assertEquals(key.publicKey, hpkeOnly.marshalPublicKeyHex())
+
+        // A post-quantum key that is refused leaves nothing to seal to,
+        // whatever the HPKE key is.
+        val refused = listOf(
+            pq.copy(data = failingMlKemCheck(hybrid.publicKey)),
+            pq.copy(data = hybrid.publicKey.dropLast(2)),
+            pq.copy(format = HPKE_X25519_FORMAT, data = key.publicKey),
+            pq.copy(format = "https://tinfoil.sh/key/other-hpke/v1"),
+        )
+        for (item in refused) {
+            val error = assertFailsWith<AttestationException>("$item") { EhbpSealing.sealingKeyOf(facts(hpke, item)) }
+            assertTrue(error.message!!.contains("hpke-pq"), error.message)
+        }
+
+        // Without an hpke key there is nothing to seal to, even with an
+        // hpke-pq key.
+        assertFailsWith<AttestationException> { EhbpSealing.sealingKeyOf(facts(pq)) }
+    }
+
+    private fun CryptoMaterial.copy(format: String = this.format, data: String = this.data) = CryptoMaterial(id, format, data)
+
+    @Test
     fun aHybridKeyThatFailsTheMlKemCheckIsRefused() {
         val failing = failingMlKemCheck(SealingKey(hybrid = true).publicKey)
 

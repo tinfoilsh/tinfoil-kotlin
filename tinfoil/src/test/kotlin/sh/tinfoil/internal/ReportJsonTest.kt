@@ -271,7 +271,9 @@ class ReportJsonTest {
             codeMeasurement = Measurement(snp, listOf(register(1))),
             measurement = Measurement(snp, listOf(register(1))),
         )
-        val measured = MeasuredFacts(CpuEvidence(Measurement(snp, listOf(register(2)))), "aa".repeat(32), "bb".repeat(32))
+        val measured = MeasuredFacts(
+            CpuEvidence(Measurement(snp, listOf(register(2)))), "aa".repeat(32), "bb".repeat(32), "cc".repeat(32),
+        )
         val written = json(failedAt(VerificationLayer.POLICY, PartialFacts(expected, measured)))
         assertEquals(
             Json.parseToJsonElement(
@@ -279,7 +281,8 @@ class ReportJsonTest {
                     """"code_measurement":{"platform":"sev-snp","launch":"${register(1)}"},""" +
                     """"measurement":{"platform":"sev-snp","launch":"${register(1)}"}},""" +
                     """"measured":{"cpu_measurement":{"platform":"sev-snp","launch":"${register(2)}"},""" +
-                    """"tls_public_key_fp":"${"aa".repeat(32)}","hpke_public_key_fp":"${"bb".repeat(32)}"}}""",
+                    """"tls_public_key_fp":"${"aa".repeat(32)}","hpke_public_key_fp":"${"bb".repeat(32)}",""" +
+                    """"hpke_pq_public_key_fp":"${"cc".repeat(32)}"}}""",
             ),
             written["partial_facts"],
         )
@@ -345,6 +348,6 @@ class ReportJsonTest {
     private companion object {
         val TIMES = setOf("verified_at", "freshness_expires_at", "approval_time", "signature_time")
         /** Channel keys or their fingerprints, which verified facts hold only in crypto_material. */
-        val LIFTED_KEYS = setOf("tls_public_key_fp", "hpke_public_key", "hpke_public_key_fp")
+        val LIFTED_KEYS = setOf("tls_public_key_fp", "hpke_public_key", "hpke_public_key_fp", "hpke_pq_public_key_fp")
     }
 }

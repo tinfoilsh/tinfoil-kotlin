@@ -21,21 +21,39 @@ val client = EnclaveHttpClient.create(
 }
 ```
 
-The attestation endorses the HPKE key in one of two formats, and the format
-names the KEM that bodies are sealed with: DHKEM(X25519, HKDF-SHA256) for an
-`https://tinfoil.sh/key/x25519-hpke/v1` key, and the hybrid post-quantum
-MLKEM768-X25519 (X-Wing) for an
+The attestation endorses the enclave's HPKE key as its `hpke` item, in one
+of two formats, and the format names the KEM that bodies are sealed with:
+DHKEM(X25519, HKDF-SHA256) for an `https://tinfoil.sh/key/x25519-hpke/v1`
+key, and the hybrid post-quantum MLKEM768-X25519 (X-Wing) for an
 `https://tinfoil.sh/key/mlkem768-x25519-hpke/v1` key, whose shared secret
 stays secret as long as either ML-KEM-768 or X25519 is unbroken.
-`VerifiedFacts.hpkePublicKeyFormat` says which one an enclave endorses. The
-KEM is never chosen from the enclave's EHBP key discovery, which the client
-does not use. An HPKE key in any other format fails verification with an
+`VerifiedFacts.hpkePublicKey` and `VerifiedFacts.hpkePublicKeyFormat` give
+that key and its format.
+
+An enclave may also endorse a second key, an MLKEM768-X25519 key, as its
+`hpke-pq` item, and then holds both. The client seals to the `hpke-pq` key
+when there is one, and to the `hpke` key otherwise;
+`VerifiedFacts.hpkePqPublicKey` gives the `hpke-pq` key. The key and the KEM
+are never chosen from the enclave's EHBP key discovery, which the client
+does not use, and no failure of a request that was sealed to the `hpke-pq`
+key, a key configuration mismatch included, leads to sealing to the `hpke`
+key: the request that is sent again after the enclave is verified again is
+sealed to the `hpke-pq` key of the new verification. A response to a
+request that was sealed to the `hpke-pq` key is authenticated, and fails,
+as one to a request that was sealed to the `hpke` key does, as described
+below.
+
+A document whose `hpke` item is in any other format, or whose `hpke-pq` item
+is in any format but MLKEM768-X25519, fails verification with an
 `AttestationException`, whichever transport the client uses. With
-`Transport.Ehbp`, a hybrid key whose ML-KEM-768 part fails the encapsulation
-key check of FIPS 203 Section 7.2 is an `AttestationException` too, raised
-before anything is sealed to it. Both KEMs are implemented by Bouncy Castle,
-in Java, so every supported Android version (API level 29 and later) can
-seal to either key.
+`Transport.Ehbp`, a document without an `hpke` item, whether or not it has
+an `hpke-pq` item, is an `AttestationException` too, since there is then no
+key to seal to; `Transport.Tls` does not need one. So is a hybrid key that
+the client would seal to and whose ML-KEM-768 part fails the encapsulation
+key check of FIPS 203 Section 7.2, raised before anything is sealed; a
+refused `hpke-pq` key is never a reason to seal to the `hpke` key instead.
+Both KEMs are implemented by Bouncy Castle, in Java, so every supported
+Android version (API level 29 and later) can seal to either key.
 
 The proxy URL's path is where the proxy is mounted: request paths, and the
 OpenAI clients' `v1/`, join under it whether or not it ends with `/`. A proxy

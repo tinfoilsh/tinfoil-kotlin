@@ -98,6 +98,7 @@ internal object ReportJson {
         cpuMeasurement = facts.cpu?.measurement?.let(::measurement),
         tlsPublicKeyFp = facts.tlsPublicKeyFingerprint.nullIfEmpty(),
         hpkePublicKeyFp = facts.hpkePublicKeyFingerprint.nullIfEmpty(),
+        hpkePqPublicKeyFp = facts.hpkePqPublicKeyFingerprint.nullIfEmpty(),
     )
 
     private fun form(item: CryptoMaterial): CryptoMaterialForm = CryptoMaterialForm(item.id, item.format, item.data)
@@ -233,6 +234,7 @@ internal object ReportJson {
         @SerialName("cpu_measurement") val cpuMeasurement: MeasurementForm? = null,
         @SerialName("tls_public_key_fp") val tlsPublicKeyFp: String? = null,
         @SerialName("hpke_public_key_fp") val hpkePublicKeyFp: String? = null,
+        @SerialName("hpke_pq_public_key_fp") val hpkePqPublicKeyFp: String? = null,
     )
 
     /** A measurement's platform, and its registers by name; a register that is null is unconstrained. */

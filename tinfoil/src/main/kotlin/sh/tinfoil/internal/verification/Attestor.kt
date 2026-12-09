@@ -141,21 +141,24 @@ internal class Attestor(
 
     /**
      * Requires the keys that a transport binds traffic to, in the formats
-     * that this SDK reads: a TLS key, and an HPKE key, in one of the
-     * [HpkeKeyFormat]s, when one is endorsed. It is so whichever transport
-     * the client uses.
+     * that this SDK reads, whichever transport the client uses: a TLS key;
+     * an HPKE key, when one is endorsed, in one of the [HpkeKeyFormat]s; and
+     * a post-quantum HPKE key, when one is endorsed, in the MLKEM768-X25519
+     * format. A document without an HPKE key is refused only where a body
+     * would be sealed, since TLS does not need one.
      */
     private fun requireTransportKeys(facts: VerifiedFacts) {
         requireFormat(facts, TLS_KEY_ID, TLS_KEY_FORMAT)
         if (facts.tlsPublicKeyFingerprint == null) {
             throw AttestationException("the attestation document endorses no \"$TLS_KEY_ID\" key")
         }
-        facts.cryptoMaterial.firstOrNull { it.id == HPKE_KEY_ID && HpkeKeyFormat.of(it.format) == null }?.let {
+        facts.cryptoMaterial.firstOrNull { it.id == HPKE_KEY_ID && HpkeKeyFormat.of(it.format) == null }?.let { hpke ->
             throw AttestationException(
-                "the endorsed \"$HPKE_KEY_ID\" key has the format \"${it.format}\", which is not one of " +
+                "the endorsed \"$HPKE_KEY_ID\" key has the format \"${hpke.format}\", which is not one of " +
                     HpkeKeyFormat.entries.joinToString { format -> "\"${format.uri}\"" },
             )
         }
+        requireFormat(facts, HPKE_PQ_KEY_ID, HpkeKeyFormat.MLKEM768_X25519.uri)
     }
 
     private fun requireFormat(facts: VerifiedFacts, id: String, format: String) {
@@ -189,5 +192,6 @@ internal class Attestor(
         const val TLS_KEY_ID: String = "tls"
         const val TLS_KEY_FORMAT: String = "https://tinfoil.sh/key/spki-fp-sha256/v1"
         const val HPKE_KEY_ID: String = "hpke"
+        const val HPKE_PQ_KEY_ID: String = "hpke-pq"
     }
 }

@@ -258,25 +258,34 @@ public class MeasuredFacts internal constructor(
      */
     public val tlsPublicKeyFingerprint: String?,
     /**
-     * The SHA-256 of the HPKE public key that the document endorses,
-     * lowercase hex, or null if it endorses none. It is a fingerprint, never
-     * the key. Unverified.
+     * The SHA-256 of the HPKE public key that the document endorses as its
+     * `hpke` item, in either HPKE key format, lowercase hex, or null if it
+     * endorses none. It is a fingerprint, never the key. Unverified.
      */
     public val hpkePublicKeyFingerprint: String?,
+    /**
+     * The SHA-256 of the MLKEM768-X25519 key that the document endorses as
+     * its `hpke-pq` item, lowercase hex, or null if it endorses none. It is
+     * a fingerprint, never the key. Unverified.
+     */
+    public val hpkePqPublicKeyFingerprint: String? = null,
 ) {
     override fun equals(other: Any?): Boolean =
         this === other || (
             other is MeasuredFacts &&
                 cpu == other.cpu &&
                 tlsPublicKeyFingerprint == other.tlsPublicKeyFingerprint &&
-                hpkePublicKeyFingerprint == other.hpkePublicKeyFingerprint
+                hpkePublicKeyFingerprint == other.hpkePublicKeyFingerprint &&
+                hpkePqPublicKeyFingerprint == other.hpkePqPublicKeyFingerprint
             )
 
-    override fun hashCode(): Int = Objects.hash(cpu, tlsPublicKeyFingerprint, hpkePublicKeyFingerprint)
+    override fun hashCode(): Int =
+        Objects.hash(cpu, tlsPublicKeyFingerprint, hpkePublicKeyFingerprint, hpkePqPublicKeyFingerprint)
 
     override fun toString(): String =
         "MeasuredFacts(cpu=$cpu, tlsPublicKeyFingerprint=$tlsPublicKeyFingerprint, " +
-            "hpkePublicKeyFingerprint=$hpkePublicKeyFingerprint)"
+            "hpkePublicKeyFingerprint=$hpkePublicKeyFingerprint, " +
+            "hpkePqPublicKeyFingerprint=$hpkePqPublicKeyFingerprint)"
 }
 
 /** What the CPU's authenticated hardware evidence proves. */

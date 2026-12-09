@@ -231,7 +231,7 @@ internal object VerificationPayload {
         for (item in cryptoMaterial) {
             val length = when (item.id) {
                 Attestor.TLS_KEY_ID -> KEY_HEX_LENGTH.takeIf { item.format == Attestor.TLS_KEY_FORMAT }
-                Attestor.HPKE_KEY_ID -> HpkeKeyFormat.of(item.format)?.hexLength
+                Attestor.HPKE_KEY_ID, Attestor.HPKE_PQ_KEY_ID -> HpkeKeyFormat.of(item.format)?.hexLength
                 else -> null
             }
             if (length != null) {
@@ -274,6 +274,9 @@ internal object VerificationPayload {
             cpu = form.cpuMeasurement?.let { CpuEvidence(measurement(it, "$member.cpu_measurement", full = true)) },
             tlsPublicKeyFingerprint = form.tlsPublicKeyFp?.let { hex(it, "$member.tls_public_key_fp", KEY_HEX_LENGTH) },
             hpkePublicKeyFingerprint = form.hpkePublicKeyFp?.let { hex(it, "$member.hpke_public_key_fp", KEY_HEX_LENGTH) },
+            hpkePqPublicKeyFingerprint = form.hpkePqPublicKeyFp?.let {
+                hex(it, "$member.hpke_pq_public_key_fp", KEY_HEX_LENGTH)
+            },
         )
     }
 
