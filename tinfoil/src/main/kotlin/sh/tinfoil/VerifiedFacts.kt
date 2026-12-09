@@ -52,8 +52,8 @@ public class VerifiedFacts internal constructor(
 ) {
     /**
      * Every key that the enclave endorses, in the document's order,
-     * including the two that [tlsPublicKeyFingerprint] and [hpkePublicKey]
-     * look up.
+     * including those that [tlsPublicKeyFingerprint], [hpkePublicKey] and
+     * [hpkePqPublicKey] look up.
      */
     public val cryptoMaterial: List<CryptoMaterial> = cryptoMaterial.immutableCopy()
 
@@ -68,11 +68,11 @@ public class VerifiedFacts internal constructor(
         get() = keyData(Attestor.TLS_KEY_ID, Attestor.TLS_KEY_FORMAT)
 
     /**
-     * The HPKE public key that request bodies are sealed to, lowercase hex:
-     * the data of the [cryptoMaterial] item `hpke`, in the format that
-     * [hpkePublicKeyFormat] names. Null for an enclave that endorses no such
-     * item in a format that this SDK knows, such as one that endorses only
-     * a TLS key.
+     * The enclave's HPKE public key, lowercase hex: the data of the
+     * [cryptoMaterial] item `hpke`, in the format that [hpkePublicKeyFormat]
+     * names. Request bodies are sealed to it unless the enclave also
+     * endorses an [hpkePqPublicKey]. Null for an enclave that endorses no
+     * such item in a format that this SDK knows, which a client refuses.
      */
     public val hpkePublicKey: String?
         get() = hpkeKey?.data
@@ -90,6 +90,18 @@ public class VerifiedFacts internal constructor(
      */
     public val hpkePublicKeyFormat: String?
         get() = hpkeKey?.format
+
+    /**
+     * The enclave's post-quantum HPKE public key, lowercase hex: the data of
+     * the [cryptoMaterial] item `hpke-pq`, a 1216-byte MLKEM768-X25519
+     * (X-Wing) key in the format
+     * `https://tinfoil.sh/key/mlkem768-x25519-hpke/v1`. An enclave may
+     * endorse it next to its [hpkePublicKey], and then holds both keys;
+     * request bodies are sealed to this one. Null for an enclave that
+     * endorses no such item.
+     */
+    public val hpkePqPublicKey: String?
+        get() = keyData(Attestor.HPKE_PQ_KEY_ID, HpkeKeyFormat.MLKEM768_X25519.uri)
 
     /** The item `hpke`, if it is in a format that this SDK knows. */
     private val hpkeKey: CryptoMaterial?

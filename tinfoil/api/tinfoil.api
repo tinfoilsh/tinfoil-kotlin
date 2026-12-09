@@ -222,6 +222,7 @@ public abstract interface annotation class sh/tinfoil/InternalTinfoilApi : java/
 public final class sh/tinfoil/MeasuredFacts {
 	public fun equals (Ljava/lang/Object;)Z
 	public final fun getCpu ()Lsh/tinfoil/CpuEvidence;
+	public final fun getHpkePqPublicKeyFingerprint ()Ljava/lang/String;
 	public final fun getHpkePublicKeyFingerprint ()Ljava/lang/String;
 	public final fun getTlsPublicKeyFingerprint ()Ljava/lang/String;
 	public fun hashCode ()I
@@ -620,6 +621,7 @@ public final class sh/tinfoil/VerifiedFacts {
 	public final fun getCryptoMaterial ()Ljava/util/List;
 	public final fun getEnclaveMeasurement ()Lsh/tinfoil/Measurement;
 	public final fun getFreshnessExpiresAt ()Ljava/time/Instant;
+	public final fun getHpkePqPublicKey ()Ljava/lang/String;
 	public final fun getHpkePublicKey ()Ljava/lang/String;
 	public final fun getHpkePublicKeyFormat ()Ljava/lang/String;
 	public final fun getPlatform ()Lsh/tinfoil/ArtifactVerification;

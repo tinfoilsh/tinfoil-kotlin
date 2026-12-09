@@ -185,6 +185,13 @@ public fun hpkeFormatOf(hpkePublicKey: String): String =
     if (hpkePublicKey.length == HpkeKeyFormat.MLKEM768_X25519.hexLength) HPKE_MLKEM768_X25519_FORMAT else HPKE_X25519_FORMAT
 
 /**
+ * An X25519 key that verifications endorse as their `hpke` key when a test
+ * names none, since every attestation endorses one. No test enclave holds
+ * its private key.
+ */
+public const val PLACEHOLDER_HPKE_KEY: String = "5a2e8f0c3b6d9e1f4a7c0b3e6d9f2a5c8b1e4d7a0c3f6b9e2d5a8c1f4b7e0d3a"
+
+/**
  * Verified facts that endorse [fingerprint] as the TLS key, and
  * [hpkePublicKey] as the HPKE key if there is one, in the format that
  * [hpkeFormatOf] gives it, until [expiresAt].
@@ -192,7 +199,7 @@ public fun hpkeFormatOf(hpkePublicKey: String): String =
 public fun verification(
     fingerprint: String?,
     expiresAt: Instant,
-    hpkePublicKey: String? = null,
+    hpkePublicKey: String? = PLACEHOLDER_HPKE_KEY,
     cryptoMaterial: List<CryptoMaterial> = listOfNotNull(
         fingerprint?.let { CryptoMaterial("tls", TLS_KEY_FORMAT, it) },
         hpkePublicKey?.let { CryptoMaterial("hpke", hpkeFormatOf(it), it) },
@@ -407,9 +414,9 @@ public class TestEnclave(
     @Volatile
     public var endorsed: () -> String? = { certificate.fingerprint }
 
-    /** The HPKE key that the next verification endorses; none unless a test says otherwise. */
+    /** The HPKE key that the next verification endorses; a placeholder unless a test says otherwise. */
     @Volatile
-    public var endorsedHpke: () -> String? = { null }
+    public var endorsedHpke: () -> String? = { PLACEHOLDER_HPKE_KEY }
 
     internal val verifier = FakeVerifier { _, _, _ ->
         verification(endorsed(), clock().plusSeconds(lifetimeSeconds), hpkePublicKey = endorsedHpke())

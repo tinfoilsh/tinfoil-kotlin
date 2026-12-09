@@ -46,6 +46,7 @@ class VerificationPayloadTest {
     private val tlsFormat = "https://tinfoil.sh/key/spki-fp-sha256/v1"
     private val hpkeFormat = "https://tinfoil.sh/key/x25519-hpke/v1"
     private val hybridFormat = "https://tinfoil.sh/key/mlkem768-x25519-hpke/v1"
+    private val pqFp = "ee".repeat(32)
 
     /** A 48-byte register, every byte [byte]. */
     private fun register(byte: Int): String = "%02x".format(byte).repeat(48)
@@ -476,6 +477,43 @@ class VerificationPayloadTest {
     }
 
     @Test
+    fun decodesAPostQuantumHpkeKeyNextToTheHpkeKey() {
+        val pqKey = "ef".repeat(1216)
+        val verification = decode(
+            "crypto_material" to buildJsonArray {
+                add(material("tls", tlsFormat, tlsKey))
+                add(material("hpke", hpkeFormat, hpkeKey))
+                add(material("hpke-pq", hybridFormat, pqKey))
+            },
+        )
+
+        assertEquals(hpkeKey, verification.hpkePublicKey)
+        assertEquals(hpkeFormat, verification.hpkePublicKeyFormat)
+        assertEquals(pqKey, verification.hpkePqPublicKey)
+        assertEquals(3, verification.cryptoMaterial.size)
+        assertNull(decode().hpkePqPublicKey)
+        // An hpke-pq item in another format is kept, and is not the key.
+        val x25519 = decode(
+            "crypto_material" to buildJsonArray {
+                add(material("tls", tlsFormat, tlsKey))
+                add(material("hpke-pq", hpkeFormat, hpkeKey))
+            },
+        )
+        assertNull(x25519.hpkePqPublicKey)
+        assertEquals(CryptoMaterial("hpke-pq", hpkeFormat, hpkeKey), x25519.cryptoMaterial.last())
+    }
+
+    @Test
+    fun rejectsAPostQuantumHpkeKeyOfTheWrongSize() {
+        for (key in listOf("aa".repeat(32), "aa".repeat(1215), "aa".repeat(1217), "AA".repeat(1216))) {
+            assertRejected(
+                "crypto_material.data that is not 2432",
+                "crypto_material" to buildJsonArray { add(material("hpke-pq", hybridFormat, key)) },
+            )
+        }
+    }
+
+    @Test
     fun decodesAHybridHpkeKeyWithItsFormat() {
         val hybridKey = "cd".repeat(1216)
         val verification = decode(
@@ -684,7 +722,7 @@ class VerificationPayloadTest {
                 put("artifact", obj("source" to "endorsement", "repo" to "tinfoilsh/repo", "tag" to "v1", "digest" to "d0"))
                 put("code_measurement", obj("platform" to "sev-snp", "launch" to launch))
             }
-            put("measured", obj("tls_public_key_fp" to tlsKey, "hpke_public_key_fp" to hpkeKey))
+            put("measured", obj("tls_public_key_fp" to tlsKey, "hpke_public_key_fp" to hpkeKey, "hpke_pq_public_key_fp" to pqFp))
         }
 
         val steps = buildJsonArray {
@@ -719,7 +757,12 @@ class VerificationPayloadTest {
                     codeMeasurement = Measurement(snp, listOf(launch)),
                     measurement = null,
                 ),
-                measured = MeasuredFacts(cpu = null, tlsPublicKeyFingerprint = tlsKey, hpkePublicKeyFingerprint = hpkeKey),
+                measured = MeasuredFacts(
+                    cpu = null,
+                    tlsPublicKeyFingerprint = tlsKey,
+                    hpkePublicKeyFingerprint = hpkeKey,
+                    hpkePqPublicKeyFingerprint = pqFp,
+                ),
             ),
             report.partialFacts,
         )

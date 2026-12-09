@@ -347,7 +347,7 @@ class EhbpClientTest {
 
         val error = assertFailsWith<AttestationException> { direct() }
 
-        assertTrue(error.message!!.contains("no HPKE key"), error.message)
+        assertTrue(error.message!!.contains("endorses no \"hpke\" key"), error.message)
         assertEquals(0, enclave.server.requestCount)
     }
 

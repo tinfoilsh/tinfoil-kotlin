@@ -24,6 +24,7 @@ import sh.tinfoil.testing.FakeVerifier
 import sh.tinfoil.testing.ENCAPSULATED_KEY_HEADER
 import sh.tinfoil.testing.ENCLAVE_URL_HEADER
 import sh.tinfoil.testing.SealingDispatcher
+import sh.tinfoil.testing.PLACEHOLDER_HPKE_KEY
 import sh.tinfoil.testing.SealingKey
 import sh.tinfoil.testing.containsText
 import sh.tinfoil.testing.TestAuthority
@@ -78,11 +79,15 @@ class RouterHttpClientTest {
         if (answered.isNotEmpty() && answered != hex(nonce)) {
             throw rejection(VerificationLayer.QUOTE, "the document answers another nonce")
         }
-        verification(fingerprint, clock().plusSeconds(3600), hpkePublicKey = hpkeKeys[fingerprint]?.publicKey)
+        val hpke = if (fingerprint in keyless) null else hpkeKeys[fingerprint]?.publicKey ?: PLACEHOLDER_HPKE_KEY
+        verification(fingerprint, clock().plusSeconds(3600), hpkePublicKey = hpke)
     }
 
     /** The HPKE key that each router holds, by the TLS key that its attestation names. */
     private val hpkeKeys = java.util.concurrent.ConcurrentHashMap<String, SealingKey>()
+
+    /** The TLS keys of routers whose attestations endorse no HPKE key. */
+    private val keyless: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
     /**
      * A router: one HTTPS server that serves its attestation document and
@@ -929,8 +934,8 @@ class RouterHttpClientTest {
     }
 
     @Test
-    fun aRouterThatEndorsesNoHpkeKeyIsExcludedWhenBodiesAreSealed() = test {
-        val keyless = Router().also { hpkeKeys.remove(it.certificate.fingerprint) }
+    fun aRouterThatEndorsesNoHpkeKeyIsExcluded() = test {
+        val keyless = Router().also { this@RouterHttpClientTest.keyless += it.certificate.fingerprint }
         val good = Router()
         serveRouters(keyless, good)
 

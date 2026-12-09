@@ -216,6 +216,7 @@ class AttestorTest {
     @Test
     fun theTransportKeysMustBeThereInAFormatThatIsUnderstood() = runTest {
         val hpkeFormat = "https://tinfoil.sh/key/x25519-hpke/v1"
+        val hybridFormat = "https://tinfoil.sh/key/mlkem768-x25519-hpke/v1"
         val cases = mapOf(
             "no TLS key" to verification(null, clock().plusSeconds(60)),
             "a TLS key in another format" to verification(
@@ -229,6 +230,30 @@ class AttestorTest {
                     CryptoMaterial("hpke", "https://tinfoil.sh/key/other/v1", "00"),
                 ),
             ),
+            "no HPKE key" to verification(fingerprint, clock().plusSeconds(60), hpkePublicKey = null),
+            "only a post-quantum HPKE key" to verification(
+                fingerprint, clock().plusSeconds(60),
+                cryptoMaterial = listOf(
+                    CryptoMaterial("tls", TLS_KEY_FORMAT, fingerprint),
+                    CryptoMaterial("hpke-pq", hybridFormat, "00"),
+                ),
+            ),
+            "a post-quantum HPKE key in the X25519 format" to verification(
+                fingerprint, clock().plusSeconds(60),
+                cryptoMaterial = listOf(
+                    CryptoMaterial("tls", TLS_KEY_FORMAT, fingerprint),
+                    CryptoMaterial("hpke", hpkeFormat, "00"),
+                    CryptoMaterial("hpke-pq", hpkeFormat, "00"),
+                ),
+            ),
+            "a post-quantum HPKE key in another format" to verification(
+                fingerprint, clock().plusSeconds(60),
+                cryptoMaterial = listOf(
+                    CryptoMaterial("tls", TLS_KEY_FORMAT, fingerprint),
+                    CryptoMaterial("hpke", hpkeFormat, "00"),
+                    CryptoMaterial("hpke-pq", "https://tinfoil.sh/key/other/v1", "00"),
+                ),
+            ),
         )
         for ((name, result) in cases) {
             verifier.verify = { _, _, _ -> result }
@@ -237,7 +262,7 @@ class AttestorTest {
 
         // Either HPKE key format is understood; the key itself is checked
         // where a body is sealed to it.
-        for (hpkeFormat in listOf(hpkeFormat, "https://tinfoil.sh/key/mlkem768-x25519-hpke/v1")) {
+        for (hpkeFormat in listOf(hpkeFormat, hybridFormat)) {
             verifier.verify = { _, _, _ ->
                 verification(
                     fingerprint, clock().plusSeconds(60),
@@ -252,6 +277,21 @@ class AttestorTest {
             assertEquals(hpkeFormat, facts.hpkePublicKeyFormat)
             assertEquals(3, facts.cryptoMaterial.size)
         }
+
+        // A post-quantum HPKE key next to the HPKE key, in the hybrid format.
+        verifier.verify = { _, _, _ ->
+            verification(
+                fingerprint, clock().plusSeconds(60),
+                cryptoMaterial = listOf(
+                    CryptoMaterial("tls", TLS_KEY_FORMAT, fingerprint),
+                    CryptoMaterial("hpke", hpkeFormat, "00"),
+                    CryptoMaterial("hpke-pq", hybridFormat, "01"),
+                ),
+            )
+        }
+        val facts = attestor().attest("enclave.example", pin).verifiedFacts!!
+        assertEquals("00", facts.hpkePublicKey)
+        assertEquals("01", facts.hpkePqPublicKey)
     }
 
     @Test
