@@ -34,6 +34,7 @@ import sh.tinfoil.internal.transport.LeafKeyPin
 import sh.tinfoil.internal.transport.TlsTrust
 import sh.tinfoil.internal.verification.AttestationVerifier
 import sh.tinfoil.internal.verification.Attestor
+import sh.tinfoil.internal.verification.HpkeKeyFormat
 import sh.tinfoil.testing.MainThread
 import sh.tinfoil.testing.passedReport
 import java.io.IOException
@@ -111,7 +112,7 @@ class MainThreadSafetyTest {
                 platform = null,
                 cryptoMaterial = listOf(
                     CryptoMaterial(Attestor.TLS_KEY_ID, Attestor.TLS_KEY_FORMAT, LeafKeyPin.fingerprint(leaf.certificate)),
-                    CryptoMaterial(Attestor.HPKE_KEY_ID, Attestor.HPKE_KEY_FORMAT, "cd".repeat(32)),
+                    CryptoMaterial(Attestor.HPKE_KEY_ID, HpkeKeyFormat.X25519.uri, "cd".repeat(32)),
                 ),
                 freshnessExpiresAt = Instant.now().plusSeconds(3600),
             ),

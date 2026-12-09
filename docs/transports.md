@@ -21,6 +21,22 @@ val client = EnclaveHttpClient.create(
 }
 ```
 
+The attestation endorses the HPKE key in one of two formats, and the format
+names the KEM that bodies are sealed with: DHKEM(X25519, HKDF-SHA256) for an
+`https://tinfoil.sh/key/x25519-hpke/v1` key, and the hybrid post-quantum
+MLKEM768-X25519 (X-Wing) for an
+`https://tinfoil.sh/key/mlkem768-x25519-hpke/v1` key, whose shared secret
+stays secret as long as either ML-KEM-768 or X25519 is unbroken.
+`VerifiedFacts.hpkePublicKeyFormat` says which one an enclave endorses. The
+KEM is never chosen from the enclave's EHBP key discovery, which the client
+does not use. An HPKE key in any other format fails verification with an
+`AttestationException`, whichever transport the client uses. With
+`Transport.Ehbp`, a hybrid key whose ML-KEM-768 part fails the encapsulation
+key check of FIPS 203 Section 7.2 is an `AttestationException` too, raised
+before anything is sealed to it. Both KEMs are implemented by Bouncy Castle,
+in Java, so every supported Android version (API level 29 and later) can
+seal to either key.
+
 The proxy URL's path is where the proxy is mounted: request paths, and the
 OpenAI clients' `v1/`, join under it whether or not it ends with `/`. A proxy
 on the enclave's own origin is refused; leave `proxyUrl` null to connect

@@ -226,11 +226,16 @@ internal object VerificationPayload {
         if (cryptoMaterial.map { it.id }.toSet().size != cryptoMaterial.size) {
             throw AttestationException("verification payload has two crypto_material items with one id")
         }
+        // A channel key in a format that this SDK knows has that format's
+        // exact length; items in other formats are kept as they are.
         for (item in cryptoMaterial) {
-            val isChannelKey = (item.id == Attestor.TLS_KEY_ID && item.format == Attestor.TLS_KEY_FORMAT) ||
-                (item.id == Attestor.HPKE_KEY_ID && item.format == Attestor.HPKE_KEY_FORMAT)
-            if (isChannelKey) {
-                hex(item.data, "crypto_material.data", length = KEY_HEX_LENGTH)
+            val length = when (item.id) {
+                Attestor.TLS_KEY_ID -> KEY_HEX_LENGTH.takeIf { item.format == Attestor.TLS_KEY_FORMAT }
+                Attestor.HPKE_KEY_ID -> HpkeKeyFormat.of(item.format)?.hexLength
+                else -> null
+            }
+            if (length != null) {
+                hex(item.data, "crypto_material.data", length = length)
             }
         }
         return VerifiedFacts(

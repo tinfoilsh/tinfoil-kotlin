@@ -235,17 +235,23 @@ class AttestorTest {
             assertFailsWith<AttestationException>(name) { attestor().attest("enclave.example", pin) }
         }
 
-        verifier.verify = { _, _, _ ->
-            verification(
-                fingerprint, clock().plusSeconds(60),
-                cryptoMaterial = listOf(
-                    CryptoMaterial("tls", TLS_KEY_FORMAT, fingerprint),
-                    CryptoMaterial("hpke", hpkeFormat, "00"),
-                    CryptoMaterial("other", "https://example.com/unknown", "00"),
-                ),
-            )
+        // Either HPKE key format is understood; the key itself is checked
+        // where a body is sealed to it.
+        for (hpkeFormat in listOf(hpkeFormat, "https://tinfoil.sh/key/mlkem768-x25519-hpke/v1")) {
+            verifier.verify = { _, _, _ ->
+                verification(
+                    fingerprint, clock().plusSeconds(60),
+                    cryptoMaterial = listOf(
+                        CryptoMaterial("tls", TLS_KEY_FORMAT, fingerprint),
+                        CryptoMaterial("hpke", hpkeFormat, "00"),
+                        CryptoMaterial("other", "https://example.com/unknown", "00"),
+                    ),
+                )
+            }
+            val facts = attestor().attest("enclave.example", pin).verifiedFacts!!
+            assertEquals(hpkeFormat, facts.hpkePublicKeyFormat)
+            assertEquals(3, facts.cryptoMaterial.size)
         }
-        attestor().attest("enclave.example", pin)
     }
 
     @Test

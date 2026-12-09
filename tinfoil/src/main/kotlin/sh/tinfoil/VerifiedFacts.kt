@@ -2,6 +2,7 @@ package sh.tinfoil
 
 import sh.tinfoil.internal.immutableCopy
 import sh.tinfoil.internal.verification.Attestor
+import sh.tinfoil.internal.verification.HpkeKeyFormat
 import java.time.Instant
 import java.util.Objects
 
@@ -67,13 +68,32 @@ public class VerifiedFacts internal constructor(
         get() = keyData(Attestor.TLS_KEY_ID, Attestor.TLS_KEY_FORMAT)
 
     /**
-     * The X25519 key that request bodies are encrypted to, lowercase hex:
-     * the [cryptoMaterial] item `hpke` in the format
-     * `https://tinfoil.sh/key/x25519-hpke/v1`. Null for an enclave that
-     * endorses no such item, such as one that endorses only a TLS key.
+     * The HPKE public key that request bodies are sealed to, lowercase hex:
+     * the data of the [cryptoMaterial] item `hpke`, in the format that
+     * [hpkePublicKeyFormat] names. Null for an enclave that endorses no such
+     * item in a format that this SDK knows, such as one that endorses only
+     * a TLS key.
      */
     public val hpkePublicKey: String?
-        get() = keyData(Attestor.HPKE_KEY_ID, Attestor.HPKE_KEY_FORMAT)
+        get() = hpkeKey?.data
+
+    /**
+     * The format of [hpkePublicKey], which names the KEM that request bodies
+     * are sealed with:
+     * - `https://tinfoil.sh/key/x25519-hpke/v1`: a 32-byte X25519 key, for
+     *   DHKEM(X25519, HKDF-SHA256);
+     * - `https://tinfoil.sh/key/mlkem768-x25519-hpke/v1`: a 1216-byte
+     *   MLKEM768-X25519 (X-Wing) key, a hybrid post-quantum KEM: the
+     *   ML-KEM-768 encapsulation key followed by the X25519 key.
+     *
+     * Null exactly when [hpkePublicKey] is.
+     */
+    public val hpkePublicKeyFormat: String?
+        get() = hpkeKey?.format
+
+    /** The item `hpke`, if it is in a format that this SDK knows. */
+    private val hpkeKey: CryptoMaterial?
+        get() = cryptoMaterial.firstOrNull { it.id == Attestor.HPKE_KEY_ID && HpkeKeyFormat.of(it.format) != null }
 
     /** The data of the item with exactly [id] and [format], or null if there is none. */
     private fun keyData(id: String, format: String): String? =
@@ -141,8 +161,9 @@ public class CryptoMaterial internal constructor(
     /**
      * A URI that names what the item is and how [data] encodes it, such as
      * `https://tinfoil.sh/key/spki-fp-sha256/v1` for the fingerprint of a TLS
-     * key or `https://tinfoil.sh/key/x25519-hpke/v1` for an HPKE key; both
-     * are lowercase hex.
+     * key, or `https://tinfoil.sh/key/x25519-hpke/v1` or
+     * `https://tinfoil.sh/key/mlkem768-x25519-hpke/v1` for an HPKE key; all
+     * three are lowercase hex.
      */
     public val format: String,
     /** The item, encoded as [format] says. */

@@ -84,7 +84,7 @@ class EhbpLiveTest {
         }.use { client ->
             val verified = assertNotNull(client.lastVerificationAttempt()?.report?.verifiedFacts)
             assertEquals(Transport.Ehbp(), client.transport)
-            assertTrue(Regex("[0-9a-f]{64}").matches(verified.hpkePublicKey.orEmpty()), "$verified")
+            assertAttestedHpkeKey(verified)
             assertTrue(verified.cryptoMaterial.any { it.id == "hpke" && it.data == verified.hpkePublicKey })
             assertEquals("https://$enclave/", client.baseUrl.toString())
 
@@ -117,7 +117,7 @@ class EhbpLiveTest {
             val verified = assertNotNull(client.lastVerificationAttempt()?.report?.verifiedFacts)
             Log.i(TAG, "discovered ${client.enclave} for sealed requests")
             assertEquals(Transport.Ehbp(), client.transport)
-            assertTrue(Regex("[0-9a-f]{64}").matches(verified.hpkePublicKey.orEmpty()), "$verified")
+            assertAttestedHpkeKey(verified)
             assertEquals("https://${client.enclave}/", client.baseUrl.toString())
 
             assertSealedExchange("router client", client.baseUrl, client::executeRecoverable, client)
@@ -137,4 +137,17 @@ class EhbpLiveTest {
         const val TAG = "TinfoilLive"
         const val NONCE = "Ehbp-Response-Nonce"
     }
+}
+
+/**
+ * Asserts that [facts] endorse an HPKE key in one of the two formats, of
+ * the length that its format gives it.
+ */
+internal fun assertAttestedHpkeKey(facts: VerifiedFacts) {
+    val length = when (facts.hpkePublicKeyFormat) {
+        "https://tinfoil.sh/key/x25519-hpke/v1" -> 32
+        "https://tinfoil.sh/key/mlkem768-x25519-hpke/v1" -> 1216
+        else -> throw AssertionError("no HPKE key in a known format: $facts")
+    }
+    assertTrue(Regex("[0-9a-f]{${2 * length}}").matches(facts.hpkePublicKey.orEmpty()), "$facts")
 }
