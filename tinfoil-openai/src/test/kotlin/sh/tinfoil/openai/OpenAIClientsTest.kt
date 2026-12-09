@@ -32,6 +32,7 @@ import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
+import okio.Buffer
 import sh.tinfoil.AttestationException
 import sh.tinfoil.ConfigurationException
 import sh.tinfoil.EnclaveHttpClient
@@ -42,6 +43,7 @@ import sh.tinfoil.Transport
 import sh.tinfoil.VerificationException
 import sh.tinfoil.VerificationLayer
 import sh.tinfoil.openai.internal.TinfoilEvents
+import sh.tinfoil.testing.RESPONSE_NONCE_HEADER
 import sh.tinfoil.testing.RawTlsServer
 import sh.tinfoil.testing.SealingDispatcher
 import sh.tinfoil.testing.SealingKey
@@ -870,6 +872,62 @@ class OpenAIClientsTest {
 
         assertEquals(listOf("one", "two", "three"), texts(chunks))
         assertTrue(sealing.received.single().sealed)
+    }
+
+    @Test
+    fun aSealedAnswerThatDoesNotAuthenticateIsNotTriedAgainByTheOpenAiSdk() = test {
+        val key = SealingKey()
+        // The first piece of every answer is altered on its way.
+        val sealing = SealingDispatcher({ key }) { received ->
+            val sealed = received.respond()
+            val forged = sealed.frame(completionJson("forged answer")).also { it[it.size - 1] = (it[it.size - 1] + 1).toByte() }
+            MockResponse().setHeader(RESPONSE_NONCE_HEADER, sealed.nonce).setBody(Buffer().write(forged))
+        }
+        enclave.endorsedHpke = { key.publicKey }
+        enclave.server.dispatcher = sealing
+        val sleeper = NoSleep()
+        val client = enclaveClient(transport = Transport.Ehbp(), configure = { sleeper(sleeper) })
+
+        val blocking = assertFailsWith<OpenAIException> { client.openAI.chat().completions().create(params()) }
+        assertEquals(1, sealing.received.size, "one request, one attempt")
+        val async = assertFailsWith<OpenAIException> { client.openAIAsync.chat().completions().create(params()).await() }
+        assertEquals(2, sealing.received.size)
+        val streamed = assertFailsWith<OpenAIException> {
+            client.openAIAsync.chat().completions().createStreaming(params()).asFlow().toList()
+        }
+        assertEquals(3, sealing.received.size)
+
+        for (e in listOf(blocking, async, streamed)) {
+            assertEquals(OpenAIException::class.java, e.javaClass, "not an exception that the OpenAI SDK retries")
+            val failure = assertIs<AttestationException>(e.tinfoilException)
+            assertTrue(failure.detail.contains("AEAD_DECRYPT_FAILED"), failure.detail)
+        }
+        assertEquals(0, sleeper.sleeps.get(), "the OpenAI SDK did not wait to send again")
+        assertEquals(1, enclave.fetches, "and the enclave was not verified again")
+    }
+
+    @Test
+    fun aStreamThatStopsAuthenticatingFailsAsAnAttestationFailureAndIsNotSentAgain() = test {
+        val key = SealingKey()
+        val sealing = SealingDispatcher({ key }) { received ->
+            val sealed = received.respond()
+            val later = sealed.frame(chunk("forged")).also { it[it.size - 1] = (it[it.size - 1] + 1).toByte() }
+            MockResponse().setHeader(RESPONSE_NONCE_HEADER, sealed.nonce).setHeader("Content-Type", "text/event-stream")
+                .setBody(Buffer().write(sealed.frame(chunk("one"))).write(later))
+        }
+        enclave.endorsedHpke = { key.publicKey }
+        enclave.server.dispatcher = sealing
+        val sleeper = NoSleep()
+        val client = enclaveClient(transport = Transport.Ehbp(), configure = { sleeper(sleeper) })
+
+        val error = assertFailsWith<Throwable> {
+            client.openAIAsync.chat().completions().createStreaming(params()).asFlow().toList()
+        }
+
+        assertIs<AttestationException>(error.tinfoilException, error.toString())
+        assertEquals(1, sealing.received.size, "the request was sent once")
+        assertEquals(0, sleeper.sleeps.get())
+        assertEquals(1, enclave.fetches)
     }
 
     @Test

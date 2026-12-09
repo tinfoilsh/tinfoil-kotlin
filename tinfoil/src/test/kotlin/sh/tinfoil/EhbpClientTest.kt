@@ -24,6 +24,7 @@ import okio.Buffer
 import okio.BufferedSink
 import okio.buffer
 import okio.source
+import sh.tinfoil.ehbp.protocol.ProtocolError
 import sh.tinfoil.internal.RouteSettings
 import sh.tinfoil.testing.ENCAPSULATED_KEY_HEADER
 import sh.tinfoil.testing.ENCLAVE_URL_HEADER
@@ -670,9 +671,10 @@ class EhbpClientTest {
         val client = proxied()
         atProxy.answer = { MockResponse().setBody("""{"answer":"$FORGED"}""") }
 
-        val error = assertFailsWith<IOException> { client.execute(client.post("""{"q":"$MARKER"}""")) }
+        val error = assertFailsWith<AttestationException> { client.execute(client.post("""{"q":"$MARKER"}""")) }
 
         assertTrue(error.message!!.contains("MISSING_RESPONSE_NONCE"), error.message)
+        assertFalse(error.isRetryable)
         assertFalse(error.toString().contains(FORGED))
         assertEquals(1, atProxy.received.size)
         assertEquals(1, enclave.fetches, "an answer that is not sealed is not a reason to verify again")
@@ -698,10 +700,14 @@ class EhbpClientTest {
         val nonces = listOf("", "abcd", "zz".repeat(32), "ab".repeat(33))
         for (nonce in nonces) {
             atProxy.answer = { MockResponse().setHeader(RESPONSE_NONCE_HEADER, nonce).setBody(FORGED) }
-            assertFailsWith<IOException>(nonce) { client.execute(client.post("""{"q":"$MARKER"}""")) }
+            val error = assertFailsWith<AttestationException>(nonce) { client.execute(client.post("""{"q":"$MARKER"}""")) }
+            assertTrue(error.message!!.contains("INVALID_RESPONSE_NONCE"), error.message)
         }
         atProxy.answer = { it.reply(ANSWER).addHeader(RESPONSE_NONCE_HEADER, "ab".repeat(32)) }
-        assertFailsWith<IOException>("two nonces") { client.execute(client.post("""{"q":"$MARKER"}""")) }
+        val two = assertFailsWith<AttestationException>("two nonces") { client.execute(client.post("""{"q":"$MARKER"}""")) }
+        assertTrue(two.message!!.contains("DUPLICATE_RESPONSE_NONCE"), two.message)
+        assertEquals(nonces.size + 1, atProxy.received.size, "no request was sent again")
+        assertEquals(1, enclave.fetches, "and none made the client verify again")
     }
 
     @Test
@@ -867,9 +873,12 @@ class EhbpClientTest {
         }
         assertEquals(ANSWER, client.execute(client.post("""{"q":1}""")).text())
 
-        val error = assertFailsWith<IOException> { client.execute(client.post("""{"q":2}""")) }
+        val error = assertFailsWith<AttestationException> { client.execute(client.post("""{"q":2}""")) }
 
         assertTrue(error.message!!.contains("AEAD_DECRYPT_FAILED"), error.message)
+        assertIs<ProtocolError>(error.cause)
+        assertEquals(2, atProxy.received.size, "the request was not sent again")
+        assertEquals(1, enclave.fetches, "and the enclave was not verified again")
     }
 
     @Test
@@ -974,7 +983,7 @@ class EhbpClientTest {
         val response = client.execute(client.post("""{"q":"$MARKER"}"""))
         val source = response.body!!.source()
         val delivered = Buffer()
-        val error = assertFailsWith<IOException> {
+        val error = assertFailsWith<AttestationException> {
             while (source.read(delivered, 8192) != -1L) {
                 // Read to the end, or to the failure.
             }
@@ -982,6 +991,8 @@ class EhbpClientTest {
 
         assertTrue(error.message!!.contains("AEAD_DECRYPT_FAILED"), error.message)
         assertEquals("$ANSWER|", delivered.readUtf8(), "only what authenticated was delivered")
+        assertEquals(1, atProxy.received.size, "the request was not sent again")
+        assertEquals(1, enclave.fetches, "and the enclave was not verified again")
         repeat(3) {
             assertFailsWith<IOException> { source.read(delivered, 8192) }
         }
@@ -999,7 +1010,7 @@ class EhbpClientTest {
             MockResponse().setHeader(RESPONSE_NONCE_HEADER, sealing.nonce).setBody(Buffer().write(second).write(first))
         }
         // In the first place, it fails the call.
-        val error = assertFailsWith<IOException> { client.execute(client.post("""{"q":1}""")) }
+        val error = assertFailsWith<AttestationException> { client.execute(client.post("""{"q":1}""")) }
         assertTrue(error.message!!.contains("AEAD_DECRYPT_FAILED"), error.message)
 
         // Later, it fails the read.
@@ -1011,8 +1022,10 @@ class EhbpClientTest {
             MockResponse().setHeader(RESPONSE_NONCE_HEADER, sealing.nonce).setBody(Buffer().write(first).write(third).write(second))
         }
         val response = client.execute(client.post("""{"q":1}"""))
-        val read = assertFailsWith<IOException> { response.text() }
+        val read = assertFailsWith<AttestationException> { response.text() }
         assertTrue(read.message!!.contains("AEAD_DECRYPT_FAILED"), read.message)
+        assertEquals(2, atProxy.received.size, "no request was sent again")
+        assertEquals(1, enclave.fetches, "and the enclave was not verified again")
     }
 
     @Test
@@ -1038,6 +1051,7 @@ class EhbpClientTest {
                 }
             }
             assertTrue(error.message!!.contains("FRAMING_TRUNCATED"), error.message)
+            assertNull(error.tinfoilException, "a body that ends early is a failure of the network")
             assertEquals("$ANSWER|", delivered.readUtf8())
             assertFailsWith<IOException> { source.read(delivered, 1) }
             response.close()
@@ -1051,7 +1065,7 @@ class EhbpClientTest {
 
         val response = client.execute(client.post("""{"q":1}"""))
 
-        assertFailsWith<IOException> { response.text() }
+        assertNull(assertFailsWith<IOException> { response.text() }.tinfoilException)
     }
 
     @Test
@@ -1063,7 +1077,7 @@ class EhbpClientTest {
                 .setBody(Buffer().writeInt(Int.MAX_VALUE).write(sealing.frame(ANSWER)))
         }
 
-        val error = assertFailsWith<IOException> { client.execute(client.post("""{"q":1}""")) }
+        val error = assertFailsWith<AttestationException> { client.execute(client.post("""{"q":1}""")) }
 
         assertTrue(error.message!!.contains("CHUNK_TOO_LARGE"), error.message)
     }
@@ -1519,7 +1533,7 @@ class EhbpClientTest {
         val streaming = client.newCall(client.post("""{"q":1}"""))
         val response = streaming.execute()
         streaming.cancel()
-        assertFailsWith<IOException> { response.body!!.string() }
+        assertNull(assertFailsWith<IOException> { response.body!!.string() }.tinfoilException, "the caller's cancellation")
 
         val unsent = client.newCall(client.post("""{"q":2}""")).apply { cancel() }
         assertEquals("Canceled", assertFailsWith<IOException> { unsent.execute() }.message)

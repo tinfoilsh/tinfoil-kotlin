@@ -260,12 +260,14 @@ public class EnclaveHttpClient private constructor(
      * - A request with a body is sent with the body sealed, as it is
      *   written, and its response's body is opened one piece at a time. The
      *   response is returned only once the first piece of a sealed body has
-     *   authenticated: a first piece that does not authenticate, or that
-     *   cannot be read, fails this call with an [IOException]. The rest of
-     *   the body is opened as it is read. A later piece that does not
-     *   authenticate, or a body that ends inside a piece, fails the read
-     *   with an [IOException], and nothing is delivered after that; what
-     *   was delivered before is a true beginning of the enclave's response.
+     *   authenticated: a first piece that does not authenticate fails this
+     *   call with an [AttestationException], and one that cannot be read
+     *   fails it with an [IOException]. The rest of the body is opened as
+     *   it is read. A later piece that does not authenticate fails the read
+     *   with an [AttestationException], and a body that ends inside a piece
+     *   fails it with an [IOException]; nothing is delivered after either.
+     *   What was delivered before is a true beginning of the enclave's
+     *   response.
      * - **A body that ends between two pieces ends without an error.** The
      *   protocol does not mark the last piece, so whatever ends the TLS
      *   connection can end a sealed body early, after any piece, and the
@@ -285,10 +287,11 @@ public class EnclaveHttpClient private constructor(
      *   on a thread of the sealing library's, and is sealed from its first
      *   byte on.
      * - A response to a sealed request with a status below 400 that is
-     *   not sealed fails with an [IOException], and so does a redirect,
-     *   sealed or not. That a response is sealed has to show, whatever
-     *   its status: the header that marks it as sealed is not sealed
-     *   itself. Below a status of 400, the request fails unless a piece of
+     *   not sealed fails with an [AttestationException], and so does one
+     *   whose response nonce is malformed or repeated, whatever its status.
+     *   A redirect fails with an [IOException], sealed or not. That a
+     *   response is sealed has to show, whatever its status: the header
+     *   that marks it as sealed is not sealed itself. Below a status of 400, the request fails unless a piece of
      *   the body authenticates; a piece that seals no bytes is enough,
      *   which is what the enclave sends for an empty body: such a response
      *   is read as empty. From 400 on, the body has to yield a byte, or its

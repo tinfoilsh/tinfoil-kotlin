@@ -67,19 +67,27 @@ What this mode does not protect:
   not from the enclave. A response that the enclave did not seal is
   authenticated by nothing.
 - **A sealed response can be cut short without an error.** Every piece of a
-  sealed body is authenticated, and a body that ends inside a piece fails the
-  read. A body that ends between two pieces does not: the protocol does not
-  mark the last piece, so a proxy can end a response early. What you read is
-  the enclave's, but only its content shows that it is complete, such as the
-  `[DONE]` event at the end of a stream, or JSON that parses.
+  sealed body is authenticated: a piece that does not authenticate fails the
+  read with an `AttestationException`, and a body that ends inside a piece
+  fails it as a failure of the network does. A body that ends between two
+  pieces does not: the protocol does not mark the last piece, so a proxy can
+  end a response early. What you read is the enclave's, but only its content
+  shows that it is complete, such as the `[DONE]` event at the end of a
+  stream, or JSON that parses.
 - Protocol upgrades, such as WebSockets, and `CONNECT` are refused.
 - A response that is marked as sealed has to show it. It is returned only
   once the first piece of its body has authenticated: a first piece that does
-  not authenticate fails the request, and so does a response with a status
-  below 400 that ends before any piece. An empty response that the enclave
-  sealed is read as empty, except with an error status of 400 or above, where
-  its read fails: the sealing library does not tell it there from one that
-  only claims to be sealed.
+  not authenticate fails the request with an `AttestationException`, and a
+  response with a status below 400 that ends before any piece fails it as a
+  body that is cut short does. An empty response that the enclave sealed is
+  read as empty, except with an error status of 400 or above, where its read
+  fails: the sealing library does not tell it there from one that only claims
+  to be sealed.
+- A success that is not sealed, and a response whose nonce is malformed or
+  repeated, fail the request with an `AttestationException`. Such a failure,
+  like a piece that does not authenticate, means that the response may not
+  be the enclave's: it is never retried, by this SDK or by the OpenAI SDK,
+  and does not make the client verify the enclave again.
 
 Requests to a proxy carry `X-Tinfoil-Enclave-Url: https://<enclave>`, which
 tells the proxy where to forward them. See `EnclaveHttpClient.execute` for
