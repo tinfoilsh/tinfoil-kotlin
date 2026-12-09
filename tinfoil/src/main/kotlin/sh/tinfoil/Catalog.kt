@@ -70,7 +70,9 @@ public class Catalog(entries: Map<String, CatalogEntry>) {
 public class ModelPin(
     /**
      * The repository, `tinfoilsh/name[@tag][@sha256:digest]`. With a tag or
-     * a digest, only that release of it is accepted.
+     * a digest, only that release of it is accepted. It names the source
+     * repository alone: a replica that attests through a config registry
+     * project that is named like it does not satisfy the pin.
      */
     public val repo: String,
     /**

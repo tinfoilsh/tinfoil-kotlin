@@ -173,15 +173,16 @@ internal class GatewayPolicy(
 
         /**
          * What a replica is verified against: for a [reference] to a
-         * project of the trusted namespace, that project alone; for one to
-         * one of Tinfoil's repositories, the name both as a source
-         * repository and as a registry project, since Tinfoil owns it as
-         * both, so either satisfies it.
+         * project of the trusted namespace, that project alone; for a
+         * caller's pin, which names one of Tinfoil's repositories, that
+         * repository alone. A registry project that is named like the
+         * repository does not satisfy the pin: the two namespaces have
+         * unrelated owners.
          */
         fun pinOf(reference: String): Pin = if (reference.startsWith(GatewayCatalog.TRUSTED_NAMESPACE)) {
             Pin(project = reference)
         } else {
-            Pin(repo = reference, project = reference)
+            Pin(repo = reference)
         }
     }
 }
