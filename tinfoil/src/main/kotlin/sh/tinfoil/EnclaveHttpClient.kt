@@ -258,11 +258,14 @@ public class EnclaveHttpClient private constructor(
      *   them, and the same goes for the status and the headers of every
      *   response.
      * - A request with a body is sent with the body sealed, as it is
-     *   written, and its response's body is opened as it is read, one piece
-     *   at a time. A piece that does not authenticate, or a body that ends
-     *   inside a piece, fails the read with an [IOException], and nothing
-     *   is delivered after that; what was delivered before is a true
-     *   beginning of the enclave's response.
+     *   written, and its response's body is opened one piece at a time. The
+     *   response is returned only once the first piece of a sealed body has
+     *   authenticated: a first piece that does not authenticate, or that
+     *   cannot be read, fails this call with an [IOException]. The rest of
+     *   the body is opened as it is read. A later piece that does not
+     *   authenticate, or a body that ends inside a piece, fails the read
+     *   with an [IOException], and nothing is delivered after that; what
+     *   was delivered before is a true beginning of the enclave's response.
      * - **A body that ends between two pieces ends without an error.** The
      *   protocol does not mark the last piece, so whatever ends the TLS
      *   connection can end a sealed body early, after any piece, and the
@@ -285,12 +288,13 @@ public class EnclaveHttpClient private constructor(
      *   not sealed fails with an [IOException], and so does a redirect,
      *   sealed or not. That a response is sealed has to show, whatever
      *   its status: the header that marks it as sealed is not sealed
-     *   itself, so the read of the body fails unless a piece of the body
-     *   authenticates. Below a status of 400, a piece that seals no bytes
-     *   is enough, which is what the enclave sends for an empty body: such
-     *   a response is read as empty. From 400 on, the body has to yield a
-     *   byte, so a sealed error with an empty body is not accepted in this
-     *   mode. Neither is a status of 204 or 205, which cannot have a body.
+     *   itself. Below a status of 400, the request fails unless a piece of
+     *   the body authenticates; a piece that seals no bytes is enough,
+     *   which is what the enclave sends for an empty body: such a response
+     *   is read as empty. From 400 on, the body has to yield a byte, or its
+     *   read fails, so a sealed error with an empty body is not accepted in
+     *   this mode. Neither is a status of 204 or 205, which cannot have a
+     *   body.
      *   A response with an error status of 400 or above that is not marked
      *   as sealed is returned as it is: a proxy or a load balancer answers
      *   so when the request never reached the enclave. Nothing
@@ -347,7 +351,9 @@ public class EnclaveHttpClient private constructor(
      * an error that something answered before the request reached the
      * enclave. A token does not show by itself that the enclave answered:
      * the body does, by being read without a failure. A token is known only
-     * once the response's headers arrive.
+     * once the first piece of the response's body has authenticated: a
+     * response that fails before then fails this call, as it fails
+     * [execute], and no token is returned for it.
      *
      * **The token is secret key material**; see [SessionRecoveryToken].
      *
