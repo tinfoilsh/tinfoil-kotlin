@@ -45,6 +45,7 @@ class VerificationPayloadTest {
     private val snp = "https://tinfoil.sh/predicate/sev-snp-guest/v2"
     private val tlsFormat = "https://tinfoil.sh/key/spki-fp-sha256/v1"
     private val hpkeFormat = "https://tinfoil.sh/key/x25519-hpke/v1"
+    private val hybridFormat = "https://tinfoil.sh/key/mlkem768-x25519-hpke/v1"
 
     /** A 48-byte register, every byte [byte]. */
     private fun register(byte: Int): String = "%02x".format(byte).repeat(48)
@@ -254,6 +255,7 @@ class VerificationPayloadTest {
         )
         assertNull(otherFormats.tlsPublicKeyFingerprint)
         assertNull(otherFormats.hpkePublicKey)
+        assertNull(otherFormats.hpkePublicKeyFormat)
         assertEquals(3, otherFormats.cryptoMaterial.size)
 
         val none = decode("crypto_material" to buildJsonArray { })
@@ -463,6 +465,47 @@ class VerificationPayloadTest {
                 "crypto_material" to buildJsonArray { add(material("hpke", hpkeFormat, key)) },
             )
         }
+        // A hybrid HPKE key has 1216 bytes, and nothing else will do; a
+        // 32-byte key is not one either.
+        for (key in listOf("aa".repeat(32), "aa".repeat(1215), "aa".repeat(1217), "AA".repeat(1216))) {
+            assertRejected(
+                "crypto_material.data that is not 2432",
+                "crypto_material" to buildJsonArray { add(material("hpke", hybridFormat, key)) },
+            )
+        }
+    }
+
+    @Test
+    fun decodesAHybridHpkeKeyWithItsFormat() {
+        val hybridKey = "cd".repeat(1216)
+        val verification = decode(
+            "crypto_material" to buildJsonArray {
+                add(material("tls", tlsFormat, tlsKey))
+                add(material("hpke", hybridFormat, hybridKey))
+            },
+        )
+
+        assertEquals(hybridKey, verification.hpkePublicKey)
+        assertEquals(hybridFormat, verification.hpkePublicKeyFormat)
+        assertEquals(hpkeFormat, decode().hpkePublicKeyFormat)
+    }
+
+    @Test
+    fun keepsAnItemUnderAnotherIdInAFormatThatIsNotKnown() {
+        val other = material("other", "https://example.com/key/unknown/v1", "not hex, and of any length")
+        val verification = decode(
+            "crypto_material" to buildJsonArray {
+                add(material("tls", tlsFormat, tlsKey))
+                add(material("hpke", hpkeFormat, hpkeKey))
+                add(other)
+            },
+        )
+
+        assertEquals(
+            CryptoMaterial("other", "https://example.com/key/unknown/v1", "not hex, and of any length"),
+            verification.cryptoMaterial.last(),
+        )
+        assertEquals(hpkeKey, verification.hpkePublicKey)
     }
 
     @Test

@@ -20,6 +20,7 @@ import okio.Timeout
 import okio.buffer
 import sh.tinfoil.AttestationException
 import sh.tinfoil.ConfigurationException
+import sh.tinfoil.CryptoMaterial
 import sh.tinfoil.SessionRecoveryToken
 import sh.tinfoil.TransportMode
 import sh.tinfoil.VerifiedFacts
@@ -30,6 +31,8 @@ import sh.tinfoil.ehbp.identity.fromPublicKeyHex
 import sh.tinfoil.ehbp.identity.isKeyConfigError
 import sh.tinfoil.ehbp.protocol.EncapsulatedKeyHeader
 import sh.tinfoil.ehbp.protocol.ResponseNonceHeader
+import sh.tinfoil.internal.verification.Attestor
+import sh.tinfoil.internal.verification.HpkeKeyFormat
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.ProtocolException
@@ -109,7 +112,7 @@ internal class EhbpSealing(
 
     override fun bind(verification: VerifiedFacts): EhbpTransport =
         EhbpTransport(
-            identityOf(verification.hpkePublicKey),
+            identityOf(verification.cryptoMaterial.firstOrNull { it.id == Attestor.HPKE_KEY_ID }),
             if (pinned) LeafKeyPin.of(verification.tlsPublicKeyFingerprint) else null,
             enclaveUrl, cleartext, local, dispatcher, executor, calls, settings,
         )
@@ -167,29 +170,44 @@ internal class EhbpSealing(
         private const val PROTOCOL_HEADER_PREFIX = "Ehbp-"
         private const val MAX_CONCURRENT_REQUESTS = 64
         private const val IDLE_THREAD_SECONDS = 60L
-        private const val KEY_LENGTH = 64
 
         /**
-         * The key to seal to, from the attested [key]: a raw X25519 public
-         * key in lowercase hex. A missing or malformed key is refused: there
-         * is then nothing to seal a body to.
+         * The key to seal to, from the attested `hpke` [item]: a raw public
+         * key in lowercase hex, sealed to with the KEM that the item's format
+         * names. A missing key, one in a format that this SDK does not know,
+         * and a malformed one are refused: there is then nothing to seal a
+         * body to. For an MLKEM768-X25519 key, the EHBP client checks the
+         * ML-KEM-768 encapsulation key as FIPS 203 Section 7.2 requires, so
+         * a key that fails that check is refused here, before any body is
+         * sealed to it.
          */
         @Throws(AttestationException::class)
-        fun identityOf(key: String?): Identity {
-            if (key.isNullOrEmpty()) {
+        fun identityOf(item: CryptoMaterial?): Identity {
+            if (item == null || item.data.isEmpty()) {
                 throw AttestationException(
                     "the attestation endorses no HPKE key, so no request body can be sealed to it; " +
                         "TransportMode.EHBP cannot be used with this enclave",
                 )
             }
-            if (key.length != KEY_LENGTH || !key.all { it in '0'..'9' || it in 'a'..'f' }) {
-                throw AttestationException("the attested HPKE key is not an X25519 public key in lowercase hex")
+            val format = HpkeKeyFormat.of(item.format)
+                ?: throw AttestationException("the attested HPKE key has the format \"${item.format}\", which this SDK does not know")
+            val key = item.data
+            val malformed = "the attested HPKE key is not a well-formed ${format.description} public key in lowercase hex"
+            if (key.length != format.hexLength || !key.all { it in '0'..'9' || it in 'a'..'f' }) {
+                throw AttestationException(malformed)
             }
-            return try {
+            val identity = try {
                 fromPublicKeyHex(key)
             } catch (e: IOException) {
-                throw AttestationException("the attested HPKE key is not an X25519 public key in lowercase hex", cause = e)
+                throw AttestationException(malformed, cause = e)
             }
+            // The EHBP client infers the KEM from the key's length, which
+            // the format fixes; that it is the format's KEM is checked all
+            // the same, since the format, and nothing else, decides it.
+            if (identity.kem() != format.kemId) {
+                throw AttestationException(malformed)
+            }
+            return identity
         }
     }
 }

@@ -9,6 +9,8 @@ import sh.tinfoil.ehbp.identity.ExportLabel
 import sh.tinfoil.ehbp.identity.ExportLength
 import sh.tinfoil.ehbp.identity.HPKERequestInfo
 import sh.tinfoil.ehbp.identity.Identity
+import sh.tinfoil.ehbp.identity.KemId
+import sh.tinfoil.ehbp.identity.KemIdMlkem768X25519
 import sh.tinfoil.ehbp.identity.ResponseAEAD
 import sh.tinfoil.ehbp.identity.deriveResponseKeys
 import sh.tinfoil.ehbp.identity.newIdentity
@@ -43,12 +45,19 @@ public fun ByteArray.containsText(marker: String): Boolean {
 public fun lengthPrefixed(ciphertext: ByteArray): ByteArray =
     ByteBuffer.allocate(4 + ciphertext.size).putInt(ciphertext.size).put(ciphertext).array()
 
-/** An HPKE key pair that an enclave holds, and that an attestation can endorse. */
-public class SealingKey {
-    private val identity: Identity = newIdentity()
+/**
+ * An HPKE key pair that an enclave holds, and that an attestation can
+ * endorse: an X25519 one, or an MLKEM768-X25519 one if [hybrid].
+ */
+public class SealingKey(public val hybrid: Boolean = false) {
+    private val kem: Int = if (hybrid) KemIdMlkem768X25519 else KemId
+    private val identity: Identity = newIdentity(kem)
 
     /** The public key, as an attestation endorses it. */
     public val publicKey: String = identity.marshalPublicKeyHex()
+
+    /** The key as key discovery offers it, an `application/ohttp-keys` body. */
+    public val config: ByteArray get() = identity.marshalConfig()
 
     /**
      * Opens a sealed request body with this key.
@@ -58,7 +67,7 @@ public class SealingKey {
      */
     public fun open(encapsulatedKey: String, sealed: ByteArray): OpenedRequest {
         val enc = encapsulatedKey.unhex()
-        val recipient = HPKE(HPKE.mode_base, HPKE.kem_X25519_SHA256, HPKE.kdf_HKDF_SHA256, HPKE.aead_AES_GCM256)
+        val recipient = HPKE(HPKE.mode_base, kem.toShort(), HPKE.kdf_HKDF_SHA256, HPKE.aead_AES_GCM256)
             .setupBaseR(enc, identity.privateKey(), HPKERequestInfo.toByteArray())
         val plaintext = ByteArrayOutputStream()
         val frames = ByteBuffer.wrap(sealed)
@@ -72,6 +81,21 @@ public class SealingKey {
         }
         return OpenedRequest(plaintext.toByteArray(), recipient.export(ExportLabel.toByteArray(), ExportLength), enc)
     }
+}
+
+/**
+ * [hybridPublicKey], an MLKEM768-X25519 key in hex, with the first
+ * coefficient of its ML-KEM-768 part set to 4095, which is not below the
+ * modulus 3329: a key that fails the encapsulation key check of FIPS 203
+ * Section 7.2, and is otherwise the same.
+ */
+public fun failingMlKemCheck(hybridPublicKey: String): String {
+    val bytes = hybridPublicKey.unhex()
+    require(bytes.size == 1216) { "not an MLKEM768-X25519 key" }
+    // The first coefficient is the low 12 bits of the first three bytes.
+    bytes[0] = 0xff.toByte()
+    bytes[1] = (bytes[1].toInt() or 0x0f).toByte()
+    return bytes.hex()
 }
 
 /** A request body that an enclave opened, and what it needs to seal the response. */

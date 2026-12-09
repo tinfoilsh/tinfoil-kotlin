@@ -8,13 +8,21 @@ import okhttp3.mockwebserver.MockWebServer
 import okio.BufferedSink
 import sh.tinfoil.AttestationException
 import sh.tinfoil.ConfigurationException
+import sh.tinfoil.CryptoMaterial
 import sh.tinfoil.TransportMode
+import sh.tinfoil.ehbp.identity.KemId
+import sh.tinfoil.ehbp.identity.KemIdMlkem768X25519
+import sh.tinfoil.testing.ENCAPSULATED_KEY_HEADER
+import sh.tinfoil.testing.HPKE_MLKEM768_X25519_FORMAT
+import sh.tinfoil.testing.HPKE_X25519_FORMAT
 import sh.tinfoil.testing.SealingDispatcher
 import sh.tinfoil.testing.SealingKey
 import sh.tinfoil.testing.TestAuthority
 import sh.tinfoil.testing.awaitUntil
 import sh.tinfoil.testing.containsText
+import sh.tinfoil.testing.failingMlKemCheck
 import sh.tinfoil.testing.fingerprint
+import sh.tinfoil.testing.hpkeFormatOf
 import sh.tinfoil.testing.httpsServer
 import sh.tinfoil.testing.verification
 import java.io.IOException
@@ -58,18 +66,64 @@ class EhbpSealingTest {
     private fun bind(cleartext: Boolean, hpke: String? = key.publicKey, enclaveUrl: String? = null): EhbpTransport =
         protocol(cleartext, enclaveUrl).bind(verification(authority.fingerprint, Instant.MAX, hpkePublicKey = hpke))
 
+    private fun hpke(data: String) = CryptoMaterial("hpke", hpkeFormatOf(data), data)
+
     private fun post(url: String) = Request.Builder().url(url).post("""{"q":"$MARKER"}""".toRequestBody()).build()
 
     @Test
     fun theKeyIsTheAttestedOneAndNothingElseWillDo() {
         assertEquals(TransportMode.EHBP, protocol(cleartext = false).mode)
-        assertEquals(key.publicKey, EhbpSealing.identityOf(key.publicKey).marshalPublicKeyHex())
+        val hybrid = SealingKey(hybrid = true)
+        assertEquals(key.publicKey, EhbpSealing.identityOf(hpke(key.publicKey)).marshalPublicKeyHex())
+        assertEquals(KemId, EhbpSealing.identityOf(hpke(key.publicKey)).kem())
+        assertEquals(hybrid.publicKey, EhbpSealing.identityOf(hpke(hybrid.publicKey)).marshalPublicKeyHex())
+        assertEquals(KemIdMlkem768X25519, EhbpSealing.identityOf(hpke(hybrid.publicKey)).kem())
         val refused = listOf(
             null, "", "ab", "ab".repeat(31), "ab".repeat(33), "AB".repeat(32), "g".repeat(64), "ab".repeat(32) + "\n",
+            hybrid.publicKey.dropLast(2), hybrid.publicKey + "ab", hybrid.publicKey.uppercase(),
         )
-        for (hpke in refused) {
-            assertFailsWith<AttestationException>("$hpke") { EhbpSealing.identityOf(hpke) }
-            assertFailsWith<AttestationException>("$hpke") { bind(cleartext = false, hpke = hpke) }
+        for (data in refused) {
+            assertFailsWith<AttestationException>("$data") { EhbpSealing.identityOf(data?.let(::hpke)) }
+            assertFailsWith<AttestationException>("$data") { bind(cleartext = false, hpke = data) }
+        }
+        // The format, not the length, says what the key is.
+        val misnamed = listOf(
+            CryptoMaterial("hpke", HPKE_MLKEM768_X25519_FORMAT, key.publicKey),
+            CryptoMaterial("hpke", HPKE_X25519_FORMAT, hybrid.publicKey),
+            CryptoMaterial("hpke", "https://tinfoil.sh/key/other-hpke/v1", key.publicKey),
+        )
+        for (item in misnamed) {
+            assertFailsWith<AttestationException>("$item") { EhbpSealing.identityOf(item) }
+        }
+    }
+
+    @Test
+    fun aHybridKeyThatFailsTheMlKemCheckIsRefused() {
+        val failing = failingMlKemCheck(SealingKey(hybrid = true).publicKey)
+
+        val error = assertFailsWith<AttestationException> { EhbpSealing.identityOf(hpke(failing)) }
+
+        assertTrue(error.message!!.contains("MLKEM768-X25519"), error.message)
+        assertFailsWith<AttestationException> { bind(cleartext = false, hpke = failing) }
+    }
+
+    @Test
+    fun eachKeyIsSealedToWithTheKemThatItsFormatNames() {
+        val server = tlsServer()
+        val url = "https://localhost:${server.port}/v1/echo"
+        // Encapsulated key lengths: X25519's is 32 bytes, MLKEM768-X25519's 1120.
+        for ((sealingKey, encLength) in listOf(SealingKey() to 32, SealingKey(hybrid = true) to 1120)) {
+            val dispatcher = SealingDispatcher({ sealingKey })
+            server.dispatcher = dispatcher
+
+            bind(cleartext = false, hpke = sealingKey.publicKey).newCall(post(url)).execute().use {
+                assertEquals("ok", it.body!!.string())
+            }
+
+            val received = dispatcher.received.single()
+            assertTrue(received.sealed)
+            assertEquals(2 * encLength, received.request.getHeader(ENCAPSULATED_KEY_HEADER)?.length)
+            assertEquals("""{"q":"$MARKER"}""", received.text)
         }
     }
 

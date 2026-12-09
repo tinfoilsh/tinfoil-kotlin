@@ -96,7 +96,7 @@ class GatewayLiveTest {
                 "verified a replica of $model: repo ${verification.configRepo}, code ${verification.codeDigest}, " +
                     "fresh until ${verification.freshnessExpiresAt}",
             )
-            assertTrue(Regex("[0-9a-f]{64}").matches(verification.hpkePublicKey.orEmpty()), "$verification")
+            assertAttestedHpkeKey(verification)
             val replica = client.replicas().single()
             assertEquals(report, replica.lastAttempt.report)
             assertEquals(catalog[model]!!.run { project.ifEmpty { repo } }, replica.reference)

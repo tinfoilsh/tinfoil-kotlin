@@ -47,6 +47,7 @@ import sh.tinfoil.internal.transport.TlsTrust
 import sh.tinfoil.internal.transport.UserCacheSecret
 import sh.tinfoil.internal.verification.AttestationVerifier
 import sh.tinfoil.internal.verification.Attestor
+import sh.tinfoil.internal.verification.HpkeKeyFormat
 import sh.tinfoil.internal.verification.VerifierOptions
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -172,11 +173,21 @@ private object ReusingServerSockets : ServerSocketFactory() {
 }
 
 public const val TLS_KEY_FORMAT: String = Attestor.TLS_KEY_FORMAT
-public const val HPKE_KEY_FORMAT: String = Attestor.HPKE_KEY_FORMAT
+public val HPKE_X25519_FORMAT: String = HpkeKeyFormat.X25519.uri
+public val HPKE_MLKEM768_X25519_FORMAT: String = HpkeKeyFormat.MLKEM768_X25519.uri
+
+/**
+ * The format that an attestation endorses [hpkePublicKey] in: the hybrid
+ * one for a key of its length, and the X25519 one for any other, malformed
+ * keys included.
+ */
+public fun hpkeFormatOf(hpkePublicKey: String): String =
+    if (hpkePublicKey.length == HpkeKeyFormat.MLKEM768_X25519.hexLength) HPKE_MLKEM768_X25519_FORMAT else HPKE_X25519_FORMAT
 
 /**
  * Verified facts that endorse [fingerprint] as the TLS key, and
- * [hpkePublicKey] as the HPKE key if there is one, until [expiresAt].
+ * [hpkePublicKey] as the HPKE key if there is one, in the format that
+ * [hpkeFormatOf] gives it, until [expiresAt].
  */
 public fun verification(
     fingerprint: String?,
@@ -184,7 +195,7 @@ public fun verification(
     hpkePublicKey: String? = null,
     cryptoMaterial: List<CryptoMaterial> = listOfNotNull(
         fingerprint?.let { CryptoMaterial("tls", TLS_KEY_FORMAT, it) },
-        hpkePublicKey?.let { CryptoMaterial("hpke", HPKE_KEY_FORMAT, it) },
+        hpkePublicKey?.let { CryptoMaterial("hpke", hpkeFormatOf(it), it) },
     ),
     codeDigest: String = "ab".repeat(32),
 ): VerifiedFacts = VerifiedFacts(

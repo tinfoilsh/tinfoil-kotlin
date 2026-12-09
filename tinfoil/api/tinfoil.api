@@ -618,6 +618,7 @@ public final class sh/tinfoil/VerifiedFacts {
 	public final fun getEnclaveMeasurement ()Lsh/tinfoil/Measurement;
 	public final fun getFreshnessExpiresAt ()Ljava/time/Instant;
 	public final fun getHpkePublicKey ()Ljava/lang/String;
+	public final fun getHpkePublicKeyFormat ()Ljava/lang/String;
 	public final fun getPlatform ()Lsh/tinfoil/ArtifactVerification;
 	public final fun getRuntime ()Lsh/tinfoil/ArtifactVerification;
 	public final fun getTlsPublicKeyFingerprint ()Ljava/lang/String;
