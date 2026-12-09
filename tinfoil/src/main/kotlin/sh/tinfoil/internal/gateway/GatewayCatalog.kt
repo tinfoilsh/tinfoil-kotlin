@@ -65,11 +65,11 @@ internal object GatewayCatalog {
      * Whether [entry] can be routed to: it has a replica, and its repository
      * is one of Tinfoil's, `tinfoilsh/name`, or its project is one of
      * Tinfoil's model enclaves, `tinfoil-inference/name`, with nothing after
-     * the name. A catalog's repository must equal the repository of the
-     * model's pin, and a model without a pin is verified against the
-     * catalog's project, so only a repository of the one trusted owner and
-     * a project of the one trusted namespace are taken from it, and never a
-     * tag, a revision or a digest, which would choose a release.
+     * the name. A catalog's project or repository must equal the one that
+     * the model's pin names, and a model without a pin is verified against
+     * the catalog's project, so only a repository of the one trusted owner
+     * and a project of the one trusted namespace are taken from it, and
+     * never a tag, a revision or a digest, which would choose a release.
      */
     fun isTrusted(entry: CatalogEntry?): Boolean = hasTrustedRepo(entry) || hasTrustedProject(entry)
 
@@ -82,7 +82,7 @@ internal object GatewayCatalog {
         entry != null && entry.hosts.isNotEmpty() && isBareUnder(entry.project, TRUSTED_NAMESPACE)
 
     /** Whether [reference] is one name under [owner], with nothing after the name. */
-    private fun isBareUnder(reference: String, owner: String): Boolean {
+    fun isBareUnder(reference: String, owner: String): Boolean {
         if (!reference.startsWith(owner)) {
             return false
         }

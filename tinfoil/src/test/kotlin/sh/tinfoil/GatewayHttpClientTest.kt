@@ -1,4 +1,6 @@
 @file:OptIn(ExperimentalTinfoilApi::class)
+// Most of these tests pin repositories, which are deprecated but still served.
+@file:Suppress("DEPRECATION")
 
 package sh.tinfoil
 
@@ -33,6 +35,7 @@ import java.io.InterruptedIOException
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -88,11 +91,49 @@ class GatewayHttpClientTest {
         val pin = mapOf("m" to ModelPin("tinfoilsh/m"))
         val refused: List<Pair<String, suspend () -> Unit>> = listOf(
             "must belong to tinfoilsh/" to { gateway.client(modelPins = mapOf("m" to ModelPin("acme/m"))) },
-            "must belong to tinfoilsh/" to { gateway.client(modelPins = mapOf("m" to ModelPin(""))) },
             "must belong to tinfoilsh/" to { gateway.client(modelPins = mapOf("m" to ModelPin("Tinfoilsh/m"))) },
             "must belong to tinfoilsh/" to { gateway.client(modelPins = mapOf("m" to ModelPin(" tinfoilsh/m"))) },
-            "must belong to tinfoilsh/" to { gateway.client(modelPins = mapOf("" to ModelPin("tinfoilsh/m"))) },
-            "must belong to tinfoilsh/" to { gateway.client(modelPins = mapOf(" \t" to ModelPin("tinfoilsh/m"))) },
+            "name a project as the pin's project" to {
+                gateway.client(modelPins = mapOf("m" to ModelPin("tinfoil-inference/m")))
+            },
+            "blank model name" to { gateway.client(modelPins = mapOf("" to ModelPin("tinfoilsh/m"))) },
+            "blank model name" to { gateway.client(modelPins = mapOf(" \t" to ModelPin("tinfoilsh/m"))) },
+            "blank model name" to { gateway.client(modelPins = mapOf("" to ModelPin(project = "tinfoil-inference/m"))) },
+            // A pin names exactly one of a project and a repository.
+            "exactly one of a project and a repository" to { gateway.client(modelPins = mapOf("m" to ModelPin(""))) },
+            "exactly one of a project and a repository" to {
+                gateway.client(modelPins = mapOf("m" to ModelPin(project = "")))
+            },
+            "exactly one of a project and a repository" to {
+                gateway.client(modelPins = mapOf("m" to ModelPin(project = "tinfoil-inference/m", repo = "tinfoilsh/m")))
+            },
+            // A project is one bare name of tinfoil-inference/, with an optional revision and digest.
+            "must be a project of tinfoil-inference/" to {
+                gateway.client(modelPins = mapOf("m" to ModelPin(project = "acme/m")))
+            },
+            "must be a project of tinfoil-inference/" to {
+                gateway.client(modelPins = mapOf("m" to ModelPin(project = "tinfoilsh/m")))
+            },
+            "must be a project of tinfoil-inference/" to {
+                gateway.client(modelPins = mapOf("m" to ModelPin(project = "Tinfoil-inference/m")))
+            },
+            "must be a project of tinfoil-inference/" to {
+                gateway.client(modelPins = mapOf("m" to ModelPin(project = " tinfoil-inference/m")))
+            },
+            "must be a project of tinfoil-inference/" to {
+                gateway.client(modelPins = mapOf("m" to ModelPin(project = "tinfoil-inference/")))
+            },
+            "must be a project of tinfoil-inference/" to {
+                gateway.client(modelPins = mapOf("m" to ModelPin(project = "tinfoil-inference/a/b@v1")))
+            },
+            "must be a project of tinfoil-inference/" to {
+                gateway.client(modelPins = mapOf("m" to ModelPin(project = "tinfoil-inference/a b")))
+            },
+            "model \"m\": freshness maximum age" to {
+                gateway.client(
+                    modelPins = mapOf("m" to ModelPin(project = "tinfoil-inference/m", policy = Policy(freshnessMaxAge = (-1).seconds))),
+                )
+            },
             "freshness maximum age" to { gateway.client(policy = Policy(freshnessMaxAge = (-1).seconds)) },
             // The client's policy is checked even if every pin has its own.
             "freshness maximum age" to {
@@ -740,6 +781,159 @@ class GatewayHttpClientTest {
         assertEquals(Pin(repo = digest), GatewayPolicy.pinOf(digest))
         assertEquals(Pin(project = "tinfoil-inference/m"), GatewayPolicy.pinOf("tinfoil-inference/m"))
     }
+
+    // Project pins.
+
+    private fun projects(vararg models: Pair<String, String>, hosts: List<String> = listOf("a.example")): Catalog =
+        Catalog(models.associate { (model, project) -> model to CatalogEntry("", hosts, project) })
+
+    @Test
+    fun aModelThatIsPinnedToAProjectIsVerifiedAgainstTheCompleteReferenceUnderThePinsPolicy() = test {
+        val reference = "tinfoil-inference/pinned@v1@sha256:${"cd".repeat(32)}"
+        gateway.serveProjects("pinned" to ("tinfoil-inference/pinned" to listOf("a.example")))
+        val ownPins = CopyOnWriteArrayList<Pin>()
+        val own = FakeVerifier { document, _, pin ->
+            ownPins += pin
+            gateway.endorsement(document.toString(Charsets.UTF_8))
+        }
+        gateway.verifierFor = { policy -> own.takeIf { policy.freshnessMaxAgeNs == 3_600_000_000_000 } }
+        val client = gateway.client(
+            modelPins = mapOf("pinned" to ModelPin(project = reference, policy = Policy(freshnessMaxAge = 1.hours))),
+        )
+        assertEquals(listOf("pinned"), client.models())
+
+        assertEquals("ok", client.execute(client.post(chat(model = "pinned"))).text())
+
+        // Against the project alone, with its revision and digest, and by the pin's verifier only.
+        assertEquals(listOf(Pin(project = reference)), ownPins)
+        assertEquals(emptyList(), gateway.verified)
+        assertEquals(listOf(Triple("a.example", reference, "pinned")), client.replicas().map { Triple(it.host, it.reference, it.pinnedModel) })
+        assertTrue(gateway.received.single().sealed)
+    }
+
+    @Test
+    fun aModelThatIsPinnedToAProjectRevisionThatItsReplicasDoNotRunIsNotSentTheBody() = test {
+        gateway.serveProjects("pinned" to ("tinfoil-inference/pinned" to listOf("a.example")))
+        // The replica's config is revision v2 of the project: as the verifier
+        // library does, it satisfies the project, or that revision of it.
+        gateway.endorse = { replica, pin ->
+            if (pin.project in setOf("tinfoil-inference/pinned", "tinfoil-inference/pinned@v2")) {
+                gateway.endorsement(replica)
+            } else {
+                gateway.refuse()
+            }
+        }
+        val client = gateway.client(modelPins = mapOf("pinned" to ModelPin(project = "tinfoil-inference/pinned@v1")))
+        assertFailsWith<AttestationException> { client.execute(client.post(chat(model = "pinned"))) }
+        assertEquals(setOf(Pin(project = "tinfoil-inference/pinned@v1")), gateway.verified.map { it.second }.toSet())
+        assertEquals(0, gateway.received.size)
+
+        val running = gateway.client(modelPins = mapOf("pinned" to ModelPin(project = "tinfoil-inference/pinned@v2")))
+        assertEquals("ok", running.execute(running.post(chat(model = "pinned"))).text())
+    }
+
+    @Test
+    fun aModelThatIsPinnedToAProjectIsNotServedFromAnEntryThatNamesOnlyARepository() = test {
+        val client = gateway.unverified(
+            modelPins = mapOf("pinned" to ModelPin(project = "tinfoil-inference/pinned")),
+            catalog = {
+                Catalog(
+                    mapOf(
+                        "pinned" to CatalogEntry("tinfoilsh/pinned", listOf("a.example")),
+                    ),
+                )
+            },
+        )
+        assertEquals(emptyList(), client.models())
+        val error = assertFailsWith<ConfigurationException> { client.ensureVerified("pinned") }
+        assertEquals(
+            "model \"pinned\" has no valid bare tinfoil-inference/ project with replicas in the gateway catalog",
+            error.detail,
+        )
+        assertFailsWith<ConfigurationException> { client.execute(client.post(chat(model = "pinned"))) }
+        assertNoIo()
+    }
+
+    @Test
+    fun aCatalogThatNamesAnotherProjectForAPinnedModelIsNotFollowedEvenWithAReplicaVerified() = test {
+        val catalog = AtomicReference(projects("pinned" to "tinfoil-inference/pinned"))
+        val client = gateway.client(
+            modelPins = mapOf("pinned" to ModelPin(project = "tinfoil-inference/pinned@v1")),
+            catalog = { catalog.get() },
+        )
+        client.execute(client.post(chat(model = "pinned"))).close()
+        assertEquals(1, gateway.attestationFetches.size)
+        assertEquals(1, gateway.received.size)
+
+        catalog.set(projects("pinned" to "tinfoil-inference/something-else"))
+        val error = assertFailsWith<AttestationException> { client.execute(client.post(chat(model = "pinned"))) }
+        assertEquals(
+            "model \"pinned\": expected project \"tinfoil-inference/pinned\", " +
+                "gateway offered \"tinfoil-inference/something-else\"",
+            error.detail,
+        )
+        assertFailsWith<AttestationException> { client.ensureVerified("pinned") }
+        // Neither evidence was fetched nor a body sent, and the verified replica was not used.
+        assertEquals(1, gateway.attestationFetches.size)
+        assertEquals(1, gateway.received.size)
+    }
+
+    @Test
+    fun aModelThatIsPinnedToAProjectIsNotSatisfiedByARepositoryThatIsNamedLikeIt() = test {
+        gateway.serveProjects("pinned" to ("tinfoil-inference/pinned" to listOf("a.example")))
+        // The replica's document carries repository collateral for a
+        // repository that is named like the pinned project, and nothing for
+        // the project: as the verifier library does, it satisfies only a pin
+        // that names that repository.
+        gateway.endorse = { replica, pin ->
+            if (pin.repo == "tinfoil-inference/pinned") gateway.endorsement(replica) else gateway.refuse()
+        }
+        val client = gateway.client(modelPins = mapOf("pinned" to ModelPin(project = "tinfoil-inference/pinned")))
+        assertFailsWith<AttestationException> { client.execute(client.post(chat(model = "pinned"))) }
+        assertEquals(0, gateway.received.size, "no body is sent")
+        assertEquals(setOf(Pin(project = "tinfoil-inference/pinned")), gateway.verified.map { it.second }.toSet())
+    }
+
+    @Test
+    fun aProjectPinAndTheSameProjectWithoutAPinAreVerifiedIndependentlyEachUnderItsOwnPolicy() = test {
+        val own = FakeVerifier { document, _, _ -> gateway.endorsement(document.toString(Charsets.UTF_8)) }
+        gateway.verifierFor = { policy -> own.takeIf { policy.freshnessMaxAgeNs == 3_600_000_000_000 } }
+        val client = gateway.client(
+            modelPins = mapOf("pinned" to ModelPin(project = "tinfoil-inference/shared", policy = Policy(freshnessMaxAge = 1.hours))),
+            catalog = { projects("pinned" to "tinfoil-inference/shared", "plain" to "tinfoil-inference/shared") },
+        )
+        client.execute(client.post(chat(model = "pinned"))).close()
+        client.execute(client.post(chat(model = "plain"))).close()
+
+        assertEquals(1, own.verifications.get())
+        assertEquals(listOf("a.example" to Pin(project = "tinfoil-inference/shared")), gateway.verified)
+        assertEquals(
+            listOf(
+                Triple("a.example", "tinfoil-inference/shared", "pinned"),
+                Triple("a.example", "tinfoil-inference/shared", "plain"),
+            ),
+            client.replicas().map { Triple(it.host, it.reference, it.pinnedModel) }.sortedBy { it.third },
+        )
+    }
+
+    @Test
+    fun aMalformedProjectReferenceIsRefusedByTheVerifierBeforeAnyIo() = test {
+        val checked = CopyOnWriteArrayList<Pin>()
+        gateway.verifier.checkPin = { pin ->
+            checked += pin
+            if (pin.project!!.contains("@@")) {
+                throw ConfigurationException("invalid config revision")
+            }
+        }
+        val error = assertFailsWith<ConfigurationException> {
+            gateway.client(modelPins = mapOf("m" to ModelPin(project = "tinfoil-inference/m@@")))
+        }
+        assertEquals("model \"m\": invalid config revision", error.detail)
+        assertEquals(listOf(Pin(project = "tinfoil-inference/m@@")), checked)
+        assertNoIo()
+    }
+
+    // Repository pins, which are deprecated.
 
     @Test
     fun aCatalogThatNamesAnotherRepositoryForAPinnedModelIsNotFollowed() = test {

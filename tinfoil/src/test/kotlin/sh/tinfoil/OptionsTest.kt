@@ -144,7 +144,7 @@ class OptionsTest {
 
     @Test
     fun theCollectionsThatTheBlockSetAreCopiedWhenItReturns() {
-        val pins = mutableMapOf("a-model" to ModelPin("tinfoilsh/a-model"))
+        val pins = mutableMapOf("a-model" to ModelPin(project = "tinfoil-inference/a-model"))
 
         val gatewaySettings = gatewaySettings { modelPins = pins }
         pins.clear()

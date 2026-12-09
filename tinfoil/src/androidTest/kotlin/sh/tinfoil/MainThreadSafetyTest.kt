@@ -217,6 +217,8 @@ class MainThreadSafetyTest {
         onMain { client.close() }
     }
 
+    // A model that the catalog serves from a repository alone takes a deprecated repository pin.
+    @Suppress("DEPRECATION")
     @Test
     fun aGatewayClientIsCreatedUsedAndClosedOnTheMainThread() {
         requireLive()

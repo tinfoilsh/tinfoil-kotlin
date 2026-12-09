@@ -87,13 +87,24 @@ A gateway client serves the models that its `modelPins` name, and a model
 without a pin only from the `tinfoil-inference` config registry project that
 the gateway's catalog names for it, which its replicas are verified against;
 a request for any other model fails with a `ConfigurationException` before
-any replica is contacted. A pinned model's replicas are verified against its
-pin's repository alone, and against one release of it if the pin has a tag or
-a digest; the gateway's catalog must name that repository for the model. A
-replica that attests through a config registry project that is named like
-the repository does not satisfy the pin, because the two namespaces have
-unrelated owners. A model without a pin, and a pin without a policy of its
-own, take the client's `policy`.
+any replica is contacted. A pin names a `tinfoil-inference` project,
+`ModelPin(project = "tinfoil-inference/name[@revision][@sha256:digest]")`: a
+pinned model's replicas are verified against that project alone, and against
+one config of it if the pin has a revision or a digest, and the gateway's
+catalog must name that project for the model, or the request fails with an
+`AttestationException` before any replica is contacted. A model without a
+pin, and a pin without a policy of its own, take the client's `policy`.
+
+A pin may instead name a repository, `ModelPin("tinfoilsh/name[@tag][@sha256:digest]")`,
+which is deprecated: a repository pin matches only v2 collateral, Tinfoil's
+model enclaves attest through `tinfoil-inference` projects, and repository
+pins will be removed together with v2 collateral. A repository pin's
+replicas are verified against that repository alone, and the catalog must
+name it for the model. A pin that names both a project and a repository, or
+neither, is refused with a `ConfigurationException` when the client is
+created. Neither kind of pin is satisfied by collateral for the other
+namespace, even under the same name, because the two namespaces have
+unrelated owners.
 
 The gateway client verifies each model's replicas separately, so its
 `ensureVerified(model)` and `reverify(model)` take the model. `reverify`
