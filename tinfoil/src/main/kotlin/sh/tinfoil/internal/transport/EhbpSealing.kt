@@ -121,7 +121,7 @@ internal class EhbpSealing(
 
     override fun bind(verification: VerifiedFacts): EhbpTransport =
         EhbpTransport(
-            identityOf(verification.cryptoMaterial.firstOrNull { it.id == Attestor.HPKE_KEY_ID }),
+            sealingKeyOf(verification),
             if (pinned) LeafKeyPin.of(verification.tlsPublicKeyFingerprint) else null,
             enclaveUrl, cleartext, local, dispatcher, executor, calls, settings,
         )
@@ -181,7 +181,29 @@ internal class EhbpSealing(
         private const val IDLE_THREAD_SECONDS = 60L
 
         /**
-         * The key to seal to, from the attested `hpke` [item]: a raw public
+         * The key that [verification] has bodies sealed to: its `hpke-pq`
+         * key when it endorses one, since Bouncy Castle implements
+         * MLKEM768-X25519 on every platform that this SDK runs on, and its
+         * `hpke` key otherwise. An `hpke-pq` key that is refused is never a
+         * reason to seal to the `hpke` key instead.
+         */
+        @Throws(AttestationException::class)
+        fun sealingKeyOf(verification: VerifiedFacts): Identity {
+            val pq = verification.cryptoMaterial.firstOrNull { it.id == Attestor.HPKE_PQ_KEY_ID }
+            if (pq != null) {
+                if (pq.format != HpkeKeyFormat.MLKEM768_X25519.uri) {
+                    throw AttestationException(
+                        "the attested HPKE key \"${pq.id}\" has the format \"${pq.format}\", " +
+                            "not \"${HpkeKeyFormat.MLKEM768_X25519.uri}\"",
+                    )
+                }
+                return identityOf(pq)
+            }
+            return identityOf(verification.cryptoMaterial.firstOrNull { it.id == Attestor.HPKE_KEY_ID })
+        }
+
+        /**
+         * The key to seal to, from an attested HPKE key [item]: a raw public
          * key in lowercase hex, sealed to with the KEM that the item's format
          * names. A missing key, one in a format that this SDK does not know,
          * and a malformed one are refused: there is then nothing to seal a
@@ -199,9 +221,9 @@ internal class EhbpSealing(
                 )
             }
             val format = HpkeKeyFormat.of(item.format)
-                ?: throw AttestationException("the attested HPKE key has the format \"${item.format}\", which this SDK does not know")
+                ?: throw AttestationException("the attested HPKE key \"${item.id}\" has the format \"${item.format}\", which this SDK does not know")
             val key = item.data
-            val malformed = "the attested HPKE key is not a well-formed ${format.description} public key in lowercase hex"
+            val malformed = "the attested HPKE key \"${item.id}\" is not a well-formed ${format.description} public key in lowercase hex"
             if (key.length != format.hexLength || !key.all { it in '0'..'9' || it in 'a'..'f' }) {
                 throw AttestationException(malformed)
             }

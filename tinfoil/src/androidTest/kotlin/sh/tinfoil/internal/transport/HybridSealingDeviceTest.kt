@@ -9,8 +9,10 @@ import sh.tinfoil.AttestationException
 import sh.tinfoil.CryptoMaterial
 import sh.tinfoil.ehbp.identity.KemIdMlkem768X25519
 import sh.tinfoil.testing.ENCAPSULATED_KEY_HEADER
+import sh.tinfoil.testing.HPKE_X25519_FORMAT
 import sh.tinfoil.testing.SealingDispatcher
 import sh.tinfoil.testing.SealingKey
+import sh.tinfoil.testing.TLS_KEY_FORMAT
 import sh.tinfoil.testing.TestAuthority
 import sh.tinfoil.testing.failingMlKemCheck
 import sh.tinfoil.testing.httpsServer
@@ -44,6 +46,27 @@ class HybridSealingDeviceTest {
         val identity = EhbpSealing.identityOf(CryptoMaterial("hpke", HYBRID_FORMAT, key.publicKey))
         assertEquals(KemIdMlkem768X25519, identity.kem())
         val transport = protocol.bind(verification(authority.fingerprint, Instant.MAX, hpkePublicKey = key.publicKey))
+        val request = Request.Builder().url("https://localhost:${server.port}/v1/echo").post("""{"q":"sealed"}""".toRequestBody()).build()
+
+        transport.newCall(request).execute().use { assertEquals("ok", it.body!!.string()) }
+
+        val received = sealing.received.single()
+        assertEquals(2 * 1120, received.request.getHeader(ENCAPSULATED_KEY_HEADER)?.length)
+        assertEquals("""{"q":"sealed"}""", received.text)
+    }
+
+    @Test
+    fun aBodyIsSealedToThePostQuantumKeyNextToAnX25519Key() {
+        val transport = protocol.bind(
+            verification(
+                authority.fingerprint, Instant.MAX,
+                cryptoMaterial = listOf(
+                    CryptoMaterial("tls", TLS_KEY_FORMAT, authority.fingerprint),
+                    CryptoMaterial("hpke", HPKE_X25519_FORMAT, SealingKey().publicKey),
+                    CryptoMaterial("hpke-pq", HYBRID_FORMAT, key.publicKey),
+                ),
+            ),
+        )
         val request = Request.Builder().url("https://localhost:${server.port}/v1/echo").post("""{"q":"sealed"}""".toRequestBody()).build()
 
         transport.newCall(request).execute().use { assertEquals("ok", it.body!!.string()) }
