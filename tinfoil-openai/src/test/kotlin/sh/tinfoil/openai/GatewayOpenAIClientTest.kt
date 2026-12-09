@@ -1,4 +1,6 @@
 @file:OptIn(ExperimentalTinfoilApi::class)
+// Most of these tests pin repositories, which are deprecated but still served.
+@file:Suppress("DEPRECATION")
 
 package sh.tinfoil.openai
 

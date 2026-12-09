@@ -74,7 +74,14 @@ internal class GatewayPolicy(
     /** What builds a verifier from a config trust and a policy. */
     newVerifier: (VerifierOptions.ConfigTrust?, VerifierOptions.Policy) -> AttestationVerifier,
 ) {
-    private class Pinned(val repo: String, val verifier: AttestationVerifier)
+    /** A pin as it was checked: the complete reference that it names, and its trust policy. */
+    private class Pinned(val reference: String, val verifier: AttestationVerifier) {
+        /** Whether [reference] names a project of the trusted namespace, not a repository. */
+        val isProject: Boolean get() = reference.startsWith(GatewayCatalog.TRUSTED_NAMESPACE)
+
+        /** [reference] without its tag, revision or digest: the name that the catalog must give. */
+        val name: String get() = reference.substringBefore('@')
+    }
 
     private val pins: Map<String, Pinned>
 
@@ -86,19 +93,15 @@ internal class GatewayPolicy(
         val verifier = newVerifier(null, VerifierInputs.policy(policy))
         val checked = HashMap<String, Pinned>()
         for ((model, pin) in pins) {
-            if (model.isBlank() || !pin.repo.startsWith(GatewayCatalog.TRUSTED_OWNER)) {
-                throw ConfigurationException(
-                    "model pin ${quote(model)} repository ${quote(pin.repo)} must belong to ${GatewayCatalog.TRUSTED_OWNER}",
-                )
-            }
+            val reference = referenceOf(model, pin)
             val verifier = try {
                 val own = pin.policy?.let { newVerifier(null, VerifierInputs.policy(it)) } ?: verifier
-                own.checkPinVerifiability(pinOf(pin.repo))
+                own.checkPinVerifiability(pinOf(reference))
                 own
             } catch (e: TinfoilException) {
                 throw ConfigurationException("model ${quote(model)}: ${e.detail}")
             }
-            checked[model] = Pinned(pin.repo, verifier)
+            checked[model] = Pinned(reference, verifier)
         }
         this.pins = checked
         this.verifier = verifier
@@ -114,13 +117,14 @@ internal class GatewayPolicy(
      * against.
      *
      * A pinned model is verified against its pin, and the catalog must name
-     * the pin's repository for it. A model without a pin is verified against
-     * the trusted project that the catalog names for it, and that alone.
+     * the pin's project, or its repository for a repository pin, for it. A
+     * model without a pin is verified against the trusted project that the
+     * catalog names for it, and that alone.
      *
      * @throws ConfigurationException if the client does not serve [model]:
      *   it names no model, or the catalog has no usable entry for it.
-     * @throws AttestationException if the catalog names another repository
-     *   for the model than its pin does.
+     * @throws AttestationException if the catalog names another project or
+     *   repository for the model than its pin does.
      */
     @Throws(TinfoilException::class)
     fun resolve(model: String, catalog: Catalog): Route {
@@ -136,19 +140,32 @@ internal class GatewayPolicy(
             }
             return Route(entry.hosts, entry.project, pinnedModel = model)
         }
+        if (pin.isProject) {
+            if (entry == null || !GatewayCatalog.hasTrustedProject(entry)) {
+                throw ConfigurationException(
+                    "model ${quote(model)} has no valid bare ${GatewayCatalog.TRUSTED_NAMESPACE} project with replicas " +
+                        "in the gateway catalog",
+                )
+            }
+            if (entry.project != pin.name) {
+                throw AttestationException(
+                    "model ${quote(model)}: expected project ${quote(pin.name)}, gateway offered ${quote(entry.project)}",
+                )
+            }
+            return Route(entry.hosts, pin.reference, pinnedModel = model)
+        }
         if (entry == null || !GatewayCatalog.hasTrustedRepo(entry)) {
             throw ConfigurationException(
                 "model ${quote(model)} has no valid bare ${GatewayCatalog.TRUSTED_OWNER} repository with replicas " +
                     "in the gateway catalog",
             )
         }
-        val repo = pin.repo.substringBefore('@')
-        if (entry.repo != repo) {
+        if (entry.repo != pin.name) {
             throw AttestationException(
-                "model ${quote(model)}: expected repository ${quote(repo)}, gateway offered ${quote(entry.repo)}",
+                "model ${quote(model)}: expected repository ${quote(pin.name)}, gateway offered ${quote(entry.repo)}",
             )
         }
-        return Route(entry.hosts, pin.repo, pinnedModel = model)
+        return Route(entry.hosts, pin.reference, pinnedModel = model)
     }
 
     /** The trust policy that [replica] is verified under: that of its pin, or the client's without one. */
@@ -169,6 +186,44 @@ internal class GatewayPolicy(
                         "in the model field of an upload, or in the ${GatewayRequest.MODEL_HEADER} header",
                 )
             }
+        }
+
+        /**
+         * The reference that [pin] names: its project, or its deprecated
+         * repository. Throws for a pin of a blank model, one that names both
+         * or neither, a project that is not one bare name of the trusted
+         * namespace with an optional revision and digest, and a repository
+         * that is not Tinfoil's. The verifier library checks the rest of
+         * the reference.
+         */
+        @Suppress("DEPRECATION")
+        @Throws(ConfigurationException::class)
+        private fun referenceOf(model: String, pin: ModelPin): String {
+            if (model.isBlank()) {
+                throw ConfigurationException("a model pin has a blank model name")
+            }
+            if (pin.project.isNotEmpty() == pin.repo.isNotEmpty()) {
+                throw ConfigurationException(
+                    "model pin ${quote(model)} must name exactly one of a project and a repository; " +
+                        "name its ${GatewayCatalog.TRUSTED_NAMESPACE} project",
+                )
+            }
+            if (pin.project.isNotEmpty()) {
+                if (!GatewayCatalog.isBareUnder(pin.project.substringBefore('@'), GatewayCatalog.TRUSTED_NAMESPACE)) {
+                    throw ConfigurationException(
+                        "model pin ${quote(model)} project ${quote(pin.project)} must be a project of " +
+                            GatewayCatalog.TRUSTED_NAMESPACE,
+                    )
+                }
+                return pin.project
+            }
+            if (!pin.repo.startsWith(GatewayCatalog.TRUSTED_OWNER)) {
+                throw ConfigurationException(
+                    "model pin ${quote(model)} repository ${quote(pin.repo)} must belong to ${GatewayCatalog.TRUSTED_OWNER}" +
+                        if (pin.repo.startsWith(GatewayCatalog.TRUSTED_NAMESPACE)) "; name a project as the pin's project" else "",
+                )
+            }
+            return pin.repo
         }
 
         /**

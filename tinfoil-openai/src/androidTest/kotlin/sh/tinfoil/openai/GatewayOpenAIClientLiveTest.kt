@@ -55,6 +55,8 @@ class GatewayOpenAIClientLiveTest {
 
     private fun live(block: suspend () -> Unit) = runBlocking { withTimeout(240.seconds) { block() } }
 
+    // A model that the catalog serves from a repository alone takes a deprecated repository pin.
+    @Suppress("DEPRECATION")
     @Test
     fun theOpenAiSdkReachesAReplicaThroughTheGateway() = live {
         val (model, entry) = GatewayHttpClient.fetchCatalog(gateway).entries.entries.first()
@@ -71,6 +73,8 @@ class GatewayOpenAIClientLiveTest {
         http.close()
     }
 
+    // A model that the catalog serves from a repository alone takes a deprecated repository pin.
+    @Suppress("DEPRECATION")
     @Test
     fun aChatIsCompletedAndStreamedThroughTheGateway() = live {
         val key = apiKey()

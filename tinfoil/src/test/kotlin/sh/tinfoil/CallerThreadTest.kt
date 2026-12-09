@@ -110,9 +110,9 @@ class CallerThreadTest {
     @Test
     fun aGatewayClientCallsTheVerifierAndReadsBodiesOffTheCallersThread() {
         val gateway = TestGateway().also { closeables += it }
-        gateway.serve("m" to ("tinfoilsh/m" to listOf("a.example")))
+        gateway.serveProjects("m" to ("tinfoil-inference/m" to listOf("a.example")))
         fromCaller {
-            val client = gateway.client(modelPins = mapOf("m" to ModelPin("tinfoilsh/m")), note = ::note)
+            val client = gateway.client(modelPins = mapOf("m" to ModelPin(project = "tinfoil-inference/m")), note = ::note)
             client.models()
             client.ensureVerified("m")
             val chat = Request.Builder().url(client.baseUrl.resolve("chat/completions")!!)

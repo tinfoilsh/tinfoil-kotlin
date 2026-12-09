@@ -233,7 +233,7 @@ public class RouterOptions internal constructor() {
  *
  * ```
  * val client = GatewayHttpClient.create {
- *     modelPins = mapOf("a-model" to ModelPin("tinfoilsh/a-model"))
+ *     modelPins = mapOf("a-model" to ModelPin(project = "tinfoil-inference/a-model"))
  * }
  * ```
  *
@@ -255,14 +255,15 @@ public class RouterOptions internal constructor() {
 @TinfoilOptionsDsl
 public class GatewayOptions internal constructor() {
     /**
-     * The repository that each of these models must run, by the model's
-     * name as requests give it, and optionally a trust policy for the
-     * model. A model that it does not name is served only from the
-     * `tinfoil-inference` config registry project that the catalog names
-     * for it, which its replicas are verified against; a request for any
-     * other model fails with a [ConfigurationException] without contacting
-     * a replica. It is empty by default. The map is copied when the block
-     * returns.
+     * The `tinfoil-inference` config registry project that each of these
+     * models must be launched from, or the repository that it must run for
+     * a deprecated repository pin, by the model's name as requests give it,
+     * and optionally a trust policy for the model. A model that it does not
+     * name is served only from the `tinfoil-inference` config registry
+     * project that the catalog names for it, which its replicas are
+     * verified against; a request for any other model fails with a
+     * [ConfigurationException] without contacting a replica. It is empty by
+     * default. The map is copied when the block returns.
      */
     public var modelPins: Map<String, ModelPin> = emptyMap()
 

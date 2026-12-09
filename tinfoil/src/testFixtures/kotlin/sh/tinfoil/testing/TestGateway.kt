@@ -138,6 +138,14 @@ public class TestGateway(
     public fun endorsement(replica: String): VerifiedFacts =
         verification("ab".repeat(32), clock().plusSeconds(3600), hpkePublicKey = key(replica).publicKey)
 
+    /** Serves [models] as the catalog: each model's config registry project and replicas. */
+    public fun serveProjects(vararg models: Pair<String, Pair<String, List<String>>>) {
+        val body = models.joinToString(",", "{", "}") { (model, entry) ->
+            """"$model":{"project":"${entry.first}","hosts":[${entry.second.joinToString(",") { "\"$it\"" }}],"context":1048576}"""
+        }
+        catalog = { MockResponse().setHeader("Content-Type", "application/json").setBody(body) }
+    }
+
     /** Serves [models] as the catalog: each model's repository and replicas. */
     public fun serve(vararg models: Pair<String, Pair<String, List<String>>>) {
         val body = models.joinToString(",", "{", "}") { (model, entry) ->
@@ -240,8 +248,11 @@ public class TestGateway(
     public companion object {
         /**
          * The pins of a client that is given none: the models `m` and
-         * `test-model`, which both run `tinfoilsh/m`.
+         * `test-model`, which both run `tinfoilsh/m`. They are repository
+         * pins, which are deprecated but still served; the tests of project
+         * pins name their own.
          */
+        @Suppress("DEPRECATION")
         public val PINS: Map<String, ModelPin> =
             mapOf("m" to ModelPin("tinfoilsh/m"), "test-model" to ModelPin("tinfoilsh/m"))
     }

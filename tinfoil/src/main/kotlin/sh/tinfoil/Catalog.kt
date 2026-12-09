@@ -60,8 +60,11 @@ public class Catalog(entries: Map<String, CatalogEntry>) {
 }
 
 /**
- * Pins a model of the gateway to the repository that its replicas must run.
- * Two pins are equal when they name the same repository and policy.
+ * Pins a model of the gateway to the config registry project that its
+ * replicas must be launched from: `ModelPin(project = "tinfoil-inference/name")`.
+ * A pin names exactly one of [project] and the deprecated [repo]; a gateway
+ * client refuses one that names both or neither. Two pins are equal when
+ * they name the same project, repository and policy.
  *
  * Experimental: the gateway route is new, and this API may change or be
  * removed in a later release.
@@ -69,12 +72,19 @@ public class Catalog(entries: Map<String, CatalogEntry>) {
 @ExperimentalTinfoilApi
 public class ModelPin(
     /**
-     * The repository, `tinfoilsh/name[@tag][@sha256:digest]`. With a tag or
-     * a digest, only that release of it is accepted. It names the source
-     * repository alone: a replica that attests through a config registry
-     * project that is named like it does not satisfy the pin.
+     * The config registry project,
+     * `tinfoil-inference/name[@revision][@sha256:digest]`; empty if the pin
+     * names a [repo] instead. With a revision or a digest, only that config
+     * is accepted. It names the project alone: a replica that attests
+     * through a repository that is named like it does not satisfy the pin.
      */
-    public val repo: String,
+    public val project: String,
+    /**
+     * The repository, `tinfoilsh/name[@tag][@sha256:digest]`; empty if the
+     * pin names a [project] instead. Deprecated: name a [project].
+     */
+    @Deprecated(REPO_DEPRECATION)
+    public val repo: String = "",
     /**
      * The policy for this model's replicas. Null uses the policy of the
      * client that the pin is given to; a policy replaces that one entirely,
@@ -83,13 +93,35 @@ public class ModelPin(
      */
     public val policy: Policy? = null,
 ) {
+    /**
+     * Pins a model to the repository that its replicas must run,
+     * `tinfoilsh/name[@tag][@sha256:digest]`. With a tag or a digest, only
+     * that release of it is accepted. It names the source repository alone:
+     * a replica that attests through a config registry project that is
+     * named like it does not satisfy the pin.
+     */
+    @Deprecated(REPO_DEPRECATION)
+    public constructor(repo: String, policy: Policy? = null) : this("", repo, policy)
+
+    @Suppress("DEPRECATION")
     override fun equals(other: Any?): Boolean =
-        this === other || (other is ModelPin && repo == other.repo && policy == other.policy)
+        this === other || (other is ModelPin && project == other.project && repo == other.repo && policy == other.policy)
 
-    override fun hashCode(): Int = Objects.hash(repo, policy)
+    @Suppress("DEPRECATION")
+    override fun hashCode(): Int = Objects.hash(project, repo, policy)
 
-    override fun toString(): String = "ModelPin(repo=$repo, policy=${policy ?: "the client's"})"
+    @Suppress("DEPRECATION")
+    override fun toString(): String {
+        val named = if (repo.isEmpty()) "project=$project" else if (project.isEmpty()) "repo=$repo" else "project=$project, repo=$repo"
+        return "ModelPin($named, policy=${policy ?: "the client's"})"
+    }
 }
+
+/** Why [ModelPin.repo] is deprecated, and what to use instead. */
+private const val REPO_DEPRECATION: String =
+    "A repository pin matches only v2 collateral, and Tinfoil's model enclaves attest through " +
+        "tinfoil-inference/ config registry projects: name the project instead, with ModelPin(project = ...). " +
+        "Repository pins will be removed together with v2 collateral."
 
 /**
  * A replica that a [GatewayHttpClient] has tried to verify: the

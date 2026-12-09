@@ -70,6 +70,8 @@ class GatewayLiveTest {
         assertFailsWith<ConfigurationException> { GatewayHttpClient.fetchCatalog("https://$gateway/") }
     }
 
+    // A model that the catalog serves from a repository alone takes a deprecated repository pin.
+    @Suppress("DEPRECATION")
     @Test
     fun aReplicaIsVerifiedThroughTheGatewayAndAnswersASealedRequest() = live {
         val results = java.util.concurrent.CopyOnWriteArrayList<VerificationAttempt>()
@@ -132,9 +134,42 @@ class GatewayLiveTest {
     }
 
     @Test
-    fun aPinnedModelIsVerifiedAgainstItsPinAndNoOtherModelIsServed() = live {
+    fun aModelThatIsPinnedToItsProjectIsVerifiedAgainstThePin() = live {
         val catalog = GatewayHttpClient.fetchCatalog(gateway)
-        // Only a model that the catalog serves from a repository alone takes a pin.
+        val pinnable = catalog.entries.filterValues { it.project.isNotEmpty() }
+        assumeTrue("the catalog serves no model from a project", pinnable.isNotEmpty())
+        val (model, entry) = pinnable.entries.first()
+        GatewayHttpClient.create {
+            modelPins = mapOf(model to ModelPin(project = entry.project))
+        }.use { client ->
+            assertTrue(model in client.models())
+            assertNotNull(client.ensureVerified(model).verifiedFacts)
+            val replica = client.replicas().single()
+            assertEquals(entry.project, replica.reference)
+            assertEquals(model, replica.pinnedModel)
+        }
+        // A pin to another project than the one that serves the model: no replica is tried.
+        GatewayHttpClient.create { modelPins = mapOf(model to ModelPin(project = "${entry.project}-other")) }.use { client ->
+            val error = assertFailsWith<AttestationException> { client.ensureVerified(model) }
+            Log.i(TAG, "a pin to another project: ${error.detail}")
+            assertEquals(emptyList(), client.replicas())
+        }
+        // A pin to a revision that the replicas do not run.
+        GatewayHttpClient.create {
+            modelPins = mapOf(model to ModelPin(project = "${entry.project}@v0.0.0-no-such-revision"))
+        }.use { client ->
+            val error = assertFailsWith<TinfoilException> { client.ensureVerified(model) }
+            Log.i(TAG, "a pin to a revision that is not running: ${error.message}")
+            assertTrue(error is AttestationException, "$error")
+            assertTrue(client.replicas().all { it.lastAttempt.error != null }, "every replica that was tried failed")
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    @Test
+    fun aModelThatIsPinnedToARepositoryIsVerifiedAgainstThePinAndNoOtherModelIsServed() = live {
+        val catalog = GatewayHttpClient.fetchCatalog(gateway)
+        // Only a model that the catalog serves from a repository alone takes a repository pin.
         val pinnable = catalog.entries.filterValues { it.project.isEmpty() }
         assumeTrue("the catalog serves no model from a repository alone", pinnable.isNotEmpty())
         val (model, entry) = pinnable.entries.first()
@@ -167,8 +202,15 @@ class GatewayLiveTest {
 
     @Test
     fun aPinThatIsNotAReferenceIsRefusedByTheVerifier() = live {
+        for (project in listOf("tinfoil-inference/bad@@", "tinfoil-inference/a@sha256:zz")) {
+            val error = assertFailsWith<ConfigurationException>(project) {
+                GatewayHttpClient.create { modelPins = mapOf("m" to ModelPin(project = project)) }
+            }
+            Log.i(TAG, "pin $project: ${error.detail}")
+        }
         for (repo in listOf("tinfoilsh/bad@@", "tinfoilsh/a b", "tinfoilsh/a@sha256:zz", "tinfoilsh/")) {
             val error = assertFailsWith<ConfigurationException>(repo) {
+                @Suppress("DEPRECATION")
                 GatewayHttpClient.create { modelPins = mapOf("m" to ModelPin(repo)) }
             }
             Log.i(TAG, "pin $repo: ${error.detail}")

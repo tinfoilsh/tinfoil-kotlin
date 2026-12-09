@@ -37,10 +37,10 @@ import java.io.IOException
  *
  * The client serves the models that it has a [ModelPin] for: a model's
  * replicas are verified against its pin, under the pin's trust policy, and
- * the gateway's catalog must name the pin's repository for the model. A
- * model without a pin is served only from the `tinfoil-inference` config
- * registry project that the catalog names for it, which its replicas are
- * verified against. A request for any other model, one that the catalog
+ * the gateway's catalog must name the pin's project, or the repository of a
+ * deprecated repository pin, for the model. A model without a pin is
+ * served only from the `tinfoil-inference` config registry project that the
+ * catalog names for it, which its replicas are verified against. A request for any other model, one that the catalog
  * lists included, fails with a [ConfigurationException] before any replica
  * is contacted.
  *
@@ -82,9 +82,9 @@ public class GatewayHttpClient private constructor(
 
     /**
      * The models that the client serves: those of the gateway's catalog
-     * that the client has pins for, whose repository the catalog names, and
-     * those without a pin that the catalog names a `tinfoil-inference`
-     * project for, sorted. No replica is verified for this, so a model that
+     * that the client has pins for, whose project or repository the catalog
+     * names, and those without a pin that the catalog names a
+     * `tinfoil-inference` project for, sorted. No replica is verified for this, so a model that
      * is listed can still fail to verify.
      *
      * The catalog is fetched again if the last fetch is more than 10
@@ -112,8 +112,8 @@ public class GatewayHttpClient private constructor(
      * @throws NetworkException if no replica's attestation document can be
      *   fetched.
      * @throws AttestationException if no replica of the model is to be
-     *   trusted, or the catalog names another repository for the model than
-     *   its pin does.
+     *   trusted, or the catalog names another project or repository for the
+     *   model than its pin does.
      */
     @Throws(IOException::class, CancellationException::class)
     public suspend fun ensureVerified(model: String): VerificationReport = router.ensureVerified(model)
@@ -141,8 +141,8 @@ public class GatewayHttpClient private constructor(
      * @throws NetworkException as described above, or if the catalog
      *   cannot be fetched.
      * @throws AttestationException if no replica of the model is to be
-     *   trusted, or the catalog names another repository for the model than
-     *   its pin does.
+     *   trusted, or the catalog names another project or repository for the
+     *   model than its pin does.
      */
     @Throws(IOException::class, CancellationException::class)
     public suspend fun reverify(model: String): VerificationReport = router.reverify(model)
@@ -243,8 +243,9 @@ public class GatewayHttpClient private constructor(
      *   fetched, or the gateway keeps routing the request away from the
      *   replica that it was sealed to.
      * @throws AttestationException if no replica of the model is to be
-     *   trusted, the catalog names another repository for the model than
-     *   its pin does, or the replica does not hold the verified key.
+     *   trusted, the catalog names another project or repository for the
+     *   model than its pin does, or the replica does not hold the verified
+     *   key.
      * @throws IOException for any other failure to exchange the request,
      *   as the HTTP client reports it.
      */
@@ -308,7 +309,7 @@ public class GatewayHttpClient private constructor(
          *
          * ```
          * val client = GatewayHttpClient.create {
-         *     modelPins = mapOf("a-model" to ModelPin("tinfoilsh/a-model"))
+         *     modelPins = mapOf("a-model" to ModelPin(project = "tinfoil-inference/a-model"))
          * }
          * ```
          *

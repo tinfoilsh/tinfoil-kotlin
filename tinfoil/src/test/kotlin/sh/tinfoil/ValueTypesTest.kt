@@ -93,8 +93,29 @@ class ValueTypesTest {
 
     @OptIn(ExperimentalTinfoilApi::class)
     @Test
-    fun modelPinsCompareByRepositoryAndPolicy() {
+    fun modelPinsCompareByProjectRepositoryAndPolicy() {
         val policy = Policy(freshnessMaxAge = 1.hours)
+        val project = "tinfoil-inference/m"
+        assertEquals(ModelPin(project = project), ModelPin(project = project))
+        assertEquals(ModelPin(project = project).hashCode(), ModelPin(project = project).hashCode())
+        assertEquals(ModelPin(project = project, policy = policy), ModelPin(project = project, policy = policy.copy()))
+        assertNotEquals(ModelPin(project = project), ModelPin(project = "tinfoil-inference/other"))
+        assertNotEquals(ModelPin(project = project, policy = policy), ModelPin(project = project))
+        assertEquals("ModelPin(project=tinfoil-inference/m, policy=the client's)", ModelPin(project = project).toString())
+        assertEquals(
+            "ModelPin(project=tinfoil-inference/m, repo=tinfoilsh/m, policy=the client's)",
+            ModelPin(project = project, repo = "tinfoilsh/m").toString(),
+        )
+    }
+
+    @OptIn(ExperimentalTinfoilApi::class)
+    @Suppress("DEPRECATION")
+    @Test
+    fun deprecatedRepositoryPinsCompareByRepositoryAndPolicy() {
+        val policy = Policy(freshnessMaxAge = 1.hours)
+        assertEquals("", ModelPin("tinfoilsh/m").project)
+        assertEquals("", ModelPin(project = "tinfoil-inference/m").repo)
+        assertNotEquals(ModelPin("tinfoilsh/m"), ModelPin(project = "tinfoilsh/m"))
         assertEquals(ModelPin("tinfoilsh/m"), ModelPin("tinfoilsh/m"))
         assertEquals(ModelPin("tinfoilsh/m").hashCode(), ModelPin("tinfoilsh/m").hashCode())
         assertEquals(ModelPin("tinfoilsh/m", policy), ModelPin("tinfoilsh/m", Policy(freshnessMaxAge = 1.hours)))
