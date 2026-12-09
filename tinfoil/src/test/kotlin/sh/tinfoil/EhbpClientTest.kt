@@ -719,8 +719,9 @@ class EhbpClientTest {
         )
         for (answer in empty) {
             atProxy.answer = answer
-            val recoverable = client.executeRecoverable(client.post("""{"q":"$MARKER"}"""))
-            val error = assertFailsWith<IOException> { recoverable.response.text() }
+            // The response is held back until a piece authenticates, so
+            // the call fails, and no status, header or token is returned.
+            val error = assertFailsWith<IOException> { client.executeRecoverable(client.post("""{"q":"$MARKER"}""")) }
             assertTrue(Regex("FRAMING_TRUNCATED|AEAD_DECRYPT_FAILED").containsMatchIn(error.message!!), error.message)
         }
         for (code in listOf(204, 205)) {
@@ -728,7 +729,8 @@ class EhbpClientTest {
             val error = assertFailsWith<IOException>("$code") { client.execute(client.post("""{"q":"$MARKER"}""")) }
             assertTrue(error.message!!.contains("FRAMING_TRUNCATED"), error.message)
         }
-        assertEquals(1, enclave.fetches)
+        assertEquals(1, enclave.fetches, "a response that proves nothing is not a reason to verify again")
+        assertEquals(empty.size + 2, atProxy.received.size, "and the request was not sent again")
     }
 
     @Test
@@ -783,9 +785,11 @@ class EhbpClientTest {
             val (nonce, frames) = stored.last()
             assertEquals(16, frames.size - 4, "the piece is an authentication tag and nothing else")
             assertEquals("", token.decryptResponse(storedResponse(nonce, frames).newBuilder().code(code).build()).text())
-            // The same piece under another response's nonce does not authenticate.
-            val other = token.decryptResponse(storedResponse("5c".repeat(32), frames).newBuilder().code(code).build())
-            val error = assertFailsWith<IOException> { other.text() }
+            // The same piece under another response's nonce does not
+            // authenticate, and the response is not opened.
+            val error = assertFailsWith<IOException> {
+                token.decryptResponse(storedResponse("5c".repeat(32), frames).newBuilder().code(code).build())
+            }
             assertTrue(error.message!!.contains("AEAD_DECRYPT_FAILED"), error.message)
         }
         // The test enclave's own way of answering sends the same.
@@ -794,7 +798,7 @@ class EhbpClientTest {
     }
 
     @Test
-    fun aStoredResponseWhoseSealedBodyProvesNothingFailsTheRead() = test {
+    fun aStoredResponseWhoseSealedBodyProvesNothingIsNotOpened() = test {
         val client = proxied()
         val recoverable = client.executeRecoverable(client.post("""{"q":"$MARKER"}"""))
         val token = assertNotNull(recoverable.recoveryToken)
@@ -804,9 +808,14 @@ class EhbpClientTest {
         for (code in listOf(200, 201, 404, 500)) {
             for (frames in listOf(ByteArray(0), Buffer().writeInt(0).writeInt(0).readByteArray())) {
                 val stored = storedResponse(forgedNonce, frames).newBuilder().code(code).build()
-                val opened = token.decryptResponse(stored)
-                assertEquals(code, opened.code)
-                val error = assertFailsWith<IOException>("$code") { opened.text() }
+                val error = assertFailsWith<IOException>("$code") {
+                    // Below 400 the response is not opened at all; from 400
+                    // on it is, and its read fails.
+                    val opened = token.decryptResponse(stored)
+                    assertTrue(code >= 400, "a $code was opened")
+                    assertEquals(code, opened.code)
+                    opened.text()
+                }
                 assertTrue(error.message!!.contains("FRAMING_TRUNCATED"), error.message)
             }
         }
@@ -846,7 +855,7 @@ class EhbpClientTest {
     }
 
     @Test
-    fun aResponseSealedForAnotherRequestFailsTheRead() = test {
+    fun aResponseSealedForAnotherRequestFails() = test {
         val client = proxied()
         val first = CopyOnWriteArrayList<Pair<String, ByteArray>>()
         atProxy.answer = { received ->
@@ -858,9 +867,9 @@ class EhbpClientTest {
         }
         assertEquals(ANSWER, client.execute(client.post("""{"q":1}""")).text())
 
-        val swapped = client.execute(client.post("""{"q":2}"""))
+        val error = assertFailsWith<IOException> { client.execute(client.post("""{"q":2}""")) }
 
-        assertFailsWith<IOException> { swapped.text() }
+        assertTrue(error.message!!.contains("AEAD_DECRYPT_FAILED"), error.message)
     }
 
     @Test
@@ -981,7 +990,7 @@ class EhbpClientTest {
     }
 
     @Test
-    fun aFrameOutOfOrderFailsTheRead() = test {
+    fun aFrameOutOfOrderFails() = test {
         val client = proxied()
         atProxy.answer = { received ->
             val sealing = received.respond()
@@ -989,10 +998,21 @@ class EhbpClientTest {
             val second = sealing.frame("second")
             MockResponse().setHeader(RESPONSE_NONCE_HEADER, sealing.nonce).setBody(Buffer().write(second).write(first))
         }
+        // In the first place, it fails the call.
+        val error = assertFailsWith<IOException> { client.execute(client.post("""{"q":1}""")) }
+        assertTrue(error.message!!.contains("AEAD_DECRYPT_FAILED"), error.message)
 
+        // Later, it fails the read.
+        atProxy.answer = { received ->
+            val sealing = received.respond()
+            val first = sealing.frame("first")
+            val second = sealing.frame("second")
+            val third = sealing.frame("third")
+            MockResponse().setHeader(RESPONSE_NONCE_HEADER, sealing.nonce).setBody(Buffer().write(first).write(third).write(second))
+        }
         val response = client.execute(client.post("""{"q":1}"""))
-
-        assertFailsWith<IOException> { response.text() }
+        val read = assertFailsWith<IOException> { response.text() }
+        assertTrue(read.message!!.contains("AEAD_DECRYPT_FAILED"), read.message)
     }
 
     @Test
@@ -1043,9 +1063,8 @@ class EhbpClientTest {
                 .setBody(Buffer().writeInt(Int.MAX_VALUE).write(sealing.frame(ANSWER)))
         }
 
-        val response = client.execute(client.post("""{"q":1}"""))
+        val error = assertFailsWith<IOException> { client.execute(client.post("""{"q":1}""")) }
 
-        val error = assertFailsWith<IOException> { response.text() }
         assertTrue(error.message!!.contains("CHUNK_TOO_LARGE"), error.message)
     }
 
@@ -1059,10 +1078,13 @@ class EhbpClientTest {
         // The meter sees an allocation of that size on this thread.
         assertTrue(allocatedHere { assertEquals(claimed, ByteArray(claimed).size) } >= claimed)
 
-        // The frame stops arriving and the body ends.
+        // The frame stops arriving and the body ends. It follows a frame
+        // that authenticates, so that the call returns the response and the
+        // frame is read here, by the read of the body.
         atProxy.answer = { received ->
-            MockResponse().setHeader(RESPONSE_NONCE_HEADER, received.respond().nonce)
-                .setBody(Buffer().writeInt(claimed).write(ByteArray(arrived)))
+            val sealing = received.respond()
+            MockResponse().setHeader(RESPONSE_NONCE_HEADER, sealing.nonce)
+                .setBody(Buffer().write(sealing.frame("")).writeInt(claimed).write(ByteArray(arrived)))
         }
         val ended = client.execute(client.post("""{"q":1}"""))
         var error: IOException? = null
@@ -1073,8 +1095,9 @@ class EhbpClientTest {
         // The frame stops arriving and the connection stays open, until
         // the call's time runs out.
         atProxy.answer = { received ->
-            MockResponse().setHeader(RESPONSE_NONCE_HEADER, received.respond().nonce)
-                .setBody(Buffer().writeInt(claimed).write(ByteArray(8 * arrived)))
+            val sealing = received.respond()
+            MockResponse().setHeader(RESPONSE_NONCE_HEADER, sealing.nonce)
+                .setBody(Buffer().write(sealing.frame("")).writeInt(claimed).write(ByteArray(8 * arrived)))
                 .throttleBody(arrived.toLong(), 3, TimeUnit.SECONDS)
         }
         val stalled = client.newCall(client.post("""{"q":1}""")).apply { timeout().timeout(1, TimeUnit.SECONDS) }.execute()
@@ -1216,9 +1239,7 @@ class EhbpClientTest {
         // The same answer marked as sealed is not a key problem: it is
         // opened like any sealed response, and does not open.
         atProxy.answer = { problem(problems[0]).setHeader(RESPONSE_NONCE_HEADER, "5c".repeat(32)) }
-        val marked = client.execute(client.post("""{"q":1}"""))
-        assertEquals(422, marked.code)
-        assertFailsWith<IOException> { marked.text() }
+        assertFailsWith<IOException> { client.execute(client.post("""{"q":1}""")) }
         // And neither is one whose type is of another case or not a string.
         for (body in listOf("""{"type":"${type.uppercase()}"}""", """{"type":["$type"]}""", """{"Type":"$type"}""")) {
             atProxy.answer = { problem(body) }
@@ -1520,7 +1541,9 @@ class EhbpClientTest {
         }
 
         val client = proxied()
-        atProxy.answer = { it.reply("x".repeat(1 shl 20), pieces = 1024).throttleBody(1024, 1, TimeUnit.SECONDS) }
+        // The first piece arrives at once, so that the response is returned,
+        // and the rest at 4 KiB a second.
+        atProxy.answer = { it.reply("x".repeat(1 shl 20), pieces = 1024).throttleBody(4096, 1, TimeUnit.SECONDS) }
         val slowBody = client.newCall(client.post("""{"q":1}""")).apply { timeout().timeout(500, TimeUnit.MILLISECONDS) }
         val response = slowBody.execute()
         val started = System.nanoTime()

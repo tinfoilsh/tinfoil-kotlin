@@ -18,7 +18,11 @@ import java.net.ProtocolException
  * is not sealed, any 32 bytes pass for its value, and a body without a
  * sealed piece leaves nothing to check it against.
  *
- * Below a status of 400 the sealing client asks for the proof: it fails a
+ * The sealing client returns a sealed response only once the first piece
+ * of its body has authenticated, or, from a status of 400 on, once the body
+ * has ended without any piece.
+ *
+ * Below a status of 400 that is the proof: the sealing client refuses a
  * body in which no piece authenticates, and a piece that seals no bytes
  * counts, so an empty response that the enclave sealed is read as empty.
  * Such a response is returned as it is.

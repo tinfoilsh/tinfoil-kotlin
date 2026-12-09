@@ -97,7 +97,9 @@ internal class EhbpSealing(
     private val dispatcher = Dispatcher()
 
     // The sealing client blocks a thread for each exchange until the
-    // response's headers arrive. Calls beyond the limit wait their turn.
+    // response's headers arrive, and for a sealed response until the first
+    // piece of its body has authenticated. Calls beyond the limit wait
+    // their turn.
     private val threads = AtomicInteger()
     private val executor = ThreadPoolExecutor(
         MAX_CONCURRENT_REQUESTS,
@@ -312,11 +314,12 @@ internal class EhbpTransport(
 
     /**
      * One request and its response, as a call. The sealing client blocks
-     * until the response's headers arrive, so the call runs on a thread of
-     * the protocol's when it is enqueued. Cancelling it, at any point,
-     * cancels the HTTP call that carries the sealed request, which also ends
-     * a read of the response body; its [timeout] spans the wait for a
-     * thread, the exchange and the reading of the response body.
+     * until the response's headers arrive, and for a sealed response until
+     * the first piece of its body has authenticated, so the call runs on a
+     * thread of the protocol's when it is enqueued. Cancelling it, at any
+     * point, cancels the HTTP call that carries the sealed request, which
+     * also ends a read of the response body; its [timeout] spans the wait
+     * for a thread, the exchange and the reading of the response body.
      */
     private inner class EhbpCall(private val original: Request) : Call, RecoverableCall {
         private val executed = AtomicBoolean()
@@ -409,7 +412,10 @@ internal class EhbpTransport(
             }
         }
 
-        /** Seals and sends the request, and returns the response with its body still to be read. */
+        /**
+         * Seals and sends the request, and returns the response with its
+         * body still to be read, past the first piece for a sealed response.
+         */
         private fun exchange(endNanos: Long?): Response {
             var response: Response? = null
             try {

@@ -73,11 +73,13 @@ What this mode does not protect:
   the enclave's, but only its content shows that it is complete, such as the
   `[DONE]` event at the end of a stream, or JSON that parses.
 - Protocol upgrades, such as WebSockets, and `CONNECT` are refused.
-- A response that is marked as sealed has to show it: the read of its body
-  fails unless a piece of it authenticates. An empty response that the
-  enclave sealed is read as empty, except with an error status of 400 or
-  above, where it is refused: the sealing library does not tell it there
-  from one that only claims to be sealed.
+- A response that is marked as sealed has to show it. It is returned only
+  once the first piece of its body has authenticated: a first piece that does
+  not authenticate fails the request, and so does a response with a status
+  below 400 that ends before any piece. An empty response that the enclave
+  sealed is read as empty, except with an error status of 400 or above, where
+  its read fails: the sealing library does not tell it there from one that
+  only claims to be sealed.
 
 Requests to a proxy carry `X-Tinfoil-Enclave-Url: https://<enclave>`, which
 tells the proxy where to forward them. See `EnclaveHttpClient.execute` for
@@ -175,6 +177,9 @@ client.executeRecoverable(request).use { recoverable ->
 // Later, with the sealed response fetched again from where it is kept:
 val plaintext = SessionRecoveryToken.fromJson(stored).decryptResponse(sealedResponse)
 ```
+
+A response whose first piece fails to authenticate, or does not arrive, fails
+`executeRecoverable` itself, and no token is returned for it.
 
 A token is secret key material for its response. Keep it in protected
 storage, never log it, and delete it once the response has been read.

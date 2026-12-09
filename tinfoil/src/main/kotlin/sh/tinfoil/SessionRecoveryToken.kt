@@ -42,9 +42,11 @@ public class SessionRecoveryToken private constructor(private val token: SealedS
      *
      * The returned response has the same status and headers, and a body
      * that yields the plaintext as it is read. Every piece is authenticated
-     * before it is yielded; a body that was altered, or that ends inside a
-     * piece, fails the read with an [IOException], and yields nothing after
-     * that. What was yielded before is a true beginning of the response.
+     * before it is yielded. A first piece that was altered fails this call,
+     * as below; a body that was altered after it, or that ends inside a
+     * later piece, fails the read with an [IOException], and yields nothing
+     * after that. What was yielded before is a true beginning of the
+     * response.
      *
      * A body that ends between two pieces is read to that end without an
      * error: the sealing marks no last piece, so a stored copy that lost
@@ -55,20 +57,24 @@ public class SessionRecoveryToken private constructor(private val token: SealedS
      * The status and the headers are not sealed, and so are not
      * authenticated. Closing the returned response closes [response].
      *
-     * This call reads nothing and does not block. Reading the returned
-     * body reads [response]'s body, and blocks as that does.
+     * This call reads [response]'s body up to the end of its first piece,
+     * and blocks until that has arrived: the response is returned only once
+     * that piece has authenticated. Reading the returned body reads the rest
+     * of [response]'s body, and blocks as that does.
      *
-     * A body in which no piece authenticates fails the read as well: the
-     * header is not sealed, so a response with nothing sealed behind it
-     * shows nothing of where it came from. With a status below 400, a
-     * piece that seals no bytes is enough, as the enclave sends it for an
-     * empty body, and the body is then read as empty. With a status of 400
-     * or above, the body has to yield a byte, so an empty one fails the
-     * read.
+     * The header is not sealed, so a response with nothing sealed behind it
+     * shows nothing of where it came from. With a status below 400, a body
+     * in which no piece authenticates is refused by this call; a piece that
+     * seals no bytes is enough, as the enclave sends it for an empty body,
+     * and the body is then read as empty. With a status of 400 or above, a
+     * first piece that does not authenticate is refused by this call too,
+     * and the body has to yield a byte, so an empty one fails the read.
      *
      * @throws IOException if [response] has no usable `Ehbp-Response-Nonce`
-     *   header or no body, or has a status of 204 or 205, which cannot have
-     *   a sealed body.
+     *   header or no body, has a status of 204 or 205, which cannot have a
+     *   sealed body, or its first piece does not authenticate or cannot be
+     *   read; or if it has a status below 400 and its body ends before any
+     *   piece.
      */
     @Throws(IOException::class)
     public fun decryptResponse(response: Response): Response = decryptResponseWithToken(response, token).proven()
