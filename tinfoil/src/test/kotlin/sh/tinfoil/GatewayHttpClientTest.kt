@@ -20,6 +20,7 @@ import okhttp3.Response
 import okhttp3.mockwebserver.MockResponse
 import okio.BufferedSink
 import sh.tinfoil.internal.gateway.GatewayCatalog
+import sh.tinfoil.internal.gateway.GatewayPolicy
 import sh.tinfoil.internal.gateway.GatewayRouter
 import sh.tinfoil.testing.ENCLAVE_URL_HEADER
 import sh.tinfoil.testing.FakeVerifier
@@ -705,6 +706,39 @@ class GatewayHttpClientTest {
         val client = gateway.client(modelPins = mapOf("pinned" to ModelPin("tinfoilsh/pinned@v2")))
         client.execute(client.post(chat(model = "pinned"))).close()
         assertEquals(listOf("a.example" to Pin(repo = "tinfoilsh/pinned@v2")), gateway.verified)
+    }
+
+    @Test
+    fun aPinnedModelIsNotSatisfiedByARegistryProjectThatIsNamedLikeItsRepository() = test {
+        gateway.serve("pinned" to ("tinfoilsh/pinned" to listOf("a.example")))
+        // The replica's document carries config registry collateral for a
+        // project that is named like the pinned repository, and nothing for
+        // the repository: as the verifier library does, it satisfies only a
+        // pin that names that project.
+        gateway.endorse = { replica, pin ->
+            if (pin.project == "tinfoilsh/pinned") gateway.endorsement(replica) else gateway.refuse()
+        }
+        val client = gateway.client(modelPins = mapOf("pinned" to ModelPin("tinfoilsh/pinned")))
+
+        assertFailsWith<AttestationException> { client.execute(client.post(chat(model = "pinned"))) }
+        assertFailsWith<AttestationException> { client.ensureVerified("pinned") }
+        assertEquals(0, gateway.received.size, "no body is sent")
+        assertEquals(setOf(Pin(repo = "tinfoilsh/pinned")), gateway.verified.map { it.second }.toSet())
+
+        // The same replica with collateral for the pinned repository verifies.
+        gateway.endorse = { replica, pin ->
+            if (pin.repo == "tinfoilsh/pinned") gateway.endorsement(replica) else gateway.refuse()
+        }
+        assertEquals("ok", client.execute(client.post(chat(model = "pinned"))).text())
+        assertTrue(gateway.received.single().sealed)
+    }
+
+    @Test
+    fun aPinNamesARepositoryAloneAndAProjectOfTheTrustedNamespaceIsAProjectAlone() {
+        val digest = "tinfoilsh/m@v1@sha256:${"cd".repeat(32)}"
+        assertEquals(Pin(repo = "tinfoilsh/m"), GatewayPolicy.pinOf("tinfoilsh/m"))
+        assertEquals(Pin(repo = digest), GatewayPolicy.pinOf(digest))
+        assertEquals(Pin(project = "tinfoil-inference/m"), GatewayPolicy.pinOf("tinfoil-inference/m"))
     }
 
     @Test
