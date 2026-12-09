@@ -130,7 +130,10 @@ attested HTTP clients and pass it to `Client.create`:
 | Gateway (experimental) | `GatewayHttpClient` | A verified replica of each model, through Tinfoil's gateway, which reads everything but the body |
 
 See [Routes](docs/routes.md) for the options of each route, the gateway's
-experimental API, and the HTTP clients without the OpenAI SDK.
+experimental API, and the HTTP clients without the OpenAI SDK. A gateway
+model pin names a `tinfoil-inference` project, with
+`ModelPin(project = ...)`; a pin that names a repository instead is
+deprecated, and will be removed together with v2 collateral.
 
 ## What is verified
 
