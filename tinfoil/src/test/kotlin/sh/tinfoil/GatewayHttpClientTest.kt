@@ -20,6 +20,7 @@ import okhttp3.Response
 import okhttp3.mockwebserver.MockResponse
 import okio.BufferedSink
 import sh.tinfoil.internal.gateway.GatewayCatalog
+import sh.tinfoil.internal.gateway.GatewayPolicy
 import sh.tinfoil.internal.gateway.GatewayRouter
 import sh.tinfoil.testing.ENCLAVE_URL_HEADER
 import sh.tinfoil.testing.FakeVerifier
@@ -135,8 +136,8 @@ class GatewayHttpClientTest {
             gateway.client(modelPins = mapOf("m" to ModelPin("tinfoilsh/m@@")))
         }
         assertEquals("model \"m\": invalid release reference", error.detail)
-        // The pin names the repository and the registry project alike.
-        assertEquals(listOf(Pin(repo = "tinfoilsh/m@@", project = "tinfoilsh/m@@")), checked)
+        // The pin names the repository alone, not a registry project.
+        assertEquals(listOf(Pin(repo = "tinfoilsh/m@@")), checked)
         assertNoIo()
     }
 
@@ -393,7 +394,7 @@ class GatewayHttpClientTest {
         // The replica was verified first, through the gateway, against the
         // repository that the catalog names for the model.
         assertEquals(listOf("a.example"), gateway.attestationFetches)
-        assertEquals(listOf("a.example" to Pin(repo = "tinfoilsh/m", project = "tinfoilsh/m")), gateway.verified)
+        assertEquals(listOf("a.example" to Pin(repo = "tinfoilsh/m")), gateway.verified)
         val received = gateway.received.single()
         assertTrue(received.sealed)
         assertEquals("/v1/chat/completions", received.request.path)
@@ -685,7 +686,7 @@ class GatewayHttpClientTest {
         // against the pin with its tag and digest, and by no other.
         val reference = "tinfoilsh/pinned@v1.2.3@sha256:${"cd".repeat(32)}"
         assertEquals(1, own.verifications.get())
-        assertEquals(listOf("a.example" to Pin(repo = "tinfoilsh/plain", project = "tinfoilsh/plain")), gateway.verified)
+        assertEquals(listOf("a.example" to Pin(repo = "tinfoilsh/plain")), gateway.verified)
         // One host, verified once as each: two verifications, two keys' worth of state.
         assertEquals(
             listOf(
@@ -704,7 +705,40 @@ class GatewayHttpClientTest {
         gateway.serve("pinned" to ("tinfoilsh/pinned" to listOf("a.example")))
         val client = gateway.client(modelPins = mapOf("pinned" to ModelPin("tinfoilsh/pinned@v2")))
         client.execute(client.post(chat(model = "pinned"))).close()
-        assertEquals(listOf("a.example" to Pin(repo = "tinfoilsh/pinned@v2", project = "tinfoilsh/pinned@v2")), gateway.verified)
+        assertEquals(listOf("a.example" to Pin(repo = "tinfoilsh/pinned@v2")), gateway.verified)
+    }
+
+    @Test
+    fun aPinnedModelIsNotSatisfiedByARegistryProjectThatIsNamedLikeItsRepository() = test {
+        gateway.serve("pinned" to ("tinfoilsh/pinned" to listOf("a.example")))
+        // The replica's document carries config registry collateral for a
+        // project that is named like the pinned repository, and nothing for
+        // the repository: as the verifier library does, it satisfies only a
+        // pin that names that project.
+        gateway.endorse = { replica, pin ->
+            if (pin.project == "tinfoilsh/pinned") gateway.endorsement(replica) else gateway.refuse()
+        }
+        val client = gateway.client(modelPins = mapOf("pinned" to ModelPin("tinfoilsh/pinned")))
+
+        assertFailsWith<AttestationException> { client.execute(client.post(chat(model = "pinned"))) }
+        assertFailsWith<AttestationException> { client.ensureVerified("pinned") }
+        assertEquals(0, gateway.received.size, "no body is sent")
+        assertEquals(setOf(Pin(repo = "tinfoilsh/pinned")), gateway.verified.map { it.second }.toSet())
+
+        // The same replica with collateral for the pinned repository verifies.
+        gateway.endorse = { replica, pin ->
+            if (pin.repo == "tinfoilsh/pinned") gateway.endorsement(replica) else gateway.refuse()
+        }
+        assertEquals("ok", client.execute(client.post(chat(model = "pinned"))).text())
+        assertTrue(gateway.received.single().sealed)
+    }
+
+    @Test
+    fun aPinNamesARepositoryAloneAndAProjectOfTheTrustedNamespaceIsAProjectAlone() {
+        val digest = "tinfoilsh/m@v1@sha256:${"cd".repeat(32)}"
+        assertEquals(Pin(repo = "tinfoilsh/m"), GatewayPolicy.pinOf("tinfoilsh/m"))
+        assertEquals(Pin(repo = digest), GatewayPolicy.pinOf(digest))
+        assertEquals(Pin(project = "tinfoil-inference/m"), GatewayPolicy.pinOf("tinfoil-inference/m"))
     }
 
     @Test
@@ -763,7 +797,7 @@ class GatewayHttpClientTest {
         // The model without a pin was appraised by the client's verifier,
         // against the project alone; a pin wins over the catalog's project.
         assertEquals(listOf("a.example" to Pin(project = "tinfoil-inference/project")), gateway.verified)
-        assertEquals(listOf(Pin(repo = "tinfoilsh/pinned", project = "tinfoilsh/pinned")), ownPins)
+        assertEquals(listOf(Pin(repo = "tinfoilsh/pinned")), ownPins)
         assertEquals(
             listOf(
                 Triple("a.example", "tinfoil-inference/project", "project"),
@@ -825,7 +859,7 @@ class GatewayHttpClientTest {
         val received = gateway.received.single()
         assertEquals("a.example", received.request.getHeader("X-Tinfoil-Seal"))
         assertEquals(listOf("a"), received.request.headers.values("X-Tinfoil-Model"))
-        assertEquals(listOf("a.example" to Pin(repo = "tinfoilsh/a", project = "tinfoilsh/a")), gateway.verified)
+        assertEquals(listOf("a.example" to Pin(repo = "tinfoilsh/a")), gateway.verified)
     }
 
     // Choosing a replica.
@@ -1165,7 +1199,7 @@ class GatewayHttpClientTest {
         // The replica that the gateway named was verified like any other,
         // against the model's pin, before the body was sealed to its key.
         assertEquals(listOf(order[0], other), gateway.attestationFetches)
-        assertEquals(setOf(Pin(repo = "tinfoilsh/m@v1", project = "tinfoilsh/m@v1")), gateway.verified.map { it.second }.toSet())
+        assertEquals(setOf(Pin(repo = "tinfoilsh/m@v1")), gateway.verified.map { it.second }.toSet())
         val received = gateway.received.single()
         assertEquals(other, received.request.getHeader("X-Tinfoil-Seal"))
         assertEquals("https://$other", received.request.getHeader(ENCLAVE_URL_HEADER))
