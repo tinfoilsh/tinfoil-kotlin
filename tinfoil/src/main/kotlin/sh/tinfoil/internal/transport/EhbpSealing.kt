@@ -184,11 +184,17 @@ internal class EhbpSealing(
          * The key that [verification] has bodies sealed to: its `hpke-pq`
          * key when it endorses one, since Bouncy Castle implements
          * MLKEM768-X25519 on every platform that this SDK runs on, and its
-         * `hpke` key otherwise. An `hpke-pq` key that is refused is never a
-         * reason to seal to the `hpke` key instead.
+         * `hpke` key otherwise. A verification without an `hpke` key is
+         * refused, with an `hpke-pq` key or without, and an `hpke-pq` key
+         * that is refused is never a reason to seal to the `hpke` key
+         * instead.
          */
         @Throws(AttestationException::class)
         fun sealingKeyOf(verification: VerifiedFacts): Identity {
+            val hpke = verification.cryptoMaterial.firstOrNull { it.id == Attestor.HPKE_KEY_ID }
+            if (hpke == null || hpke.data.isEmpty()) {
+                return identityOf(null)
+            }
             val pq = verification.cryptoMaterial.firstOrNull { it.id == Attestor.HPKE_PQ_KEY_ID }
             if (pq != null) {
                 if (pq.format != HpkeKeyFormat.MLKEM768_X25519.uri) {
@@ -199,7 +205,7 @@ internal class EhbpSealing(
                 }
                 return identityOf(pq)
             }
-            return identityOf(verification.cryptoMaterial.firstOrNull { it.id == Attestor.HPKE_KEY_ID })
+            return identityOf(hpke)
         }
 
         /**

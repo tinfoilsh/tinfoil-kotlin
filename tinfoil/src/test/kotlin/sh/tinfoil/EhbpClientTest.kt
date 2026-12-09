@@ -347,7 +347,7 @@ class EhbpClientTest {
 
         val error = assertFailsWith<AttestationException> { direct() }
 
-        assertTrue(error.message!!.contains("endorses no \"hpke\" key"), error.message)
+        assertTrue(error.message!!.contains("no HPKE key"), error.message)
         assertEquals(0, enclave.server.requestCount)
     }
 
@@ -435,7 +435,26 @@ class EhbpClientTest {
     }
 
     @Test
-    fun aPostQuantumKeyInAnotherFormatOrNoHpkeKeyIsRefusedWithEitherTransport() = test {
+    fun anEnclaveWithoutAnHpkeKeyIsRefusedForSealingButNotForTls() = test {
+        // There is no key to seal to without the hpke item, even with an
+        // hpke-pq item; TLS needs neither.
+        val pq = SealingKey(hybrid = true)
+        for (items in listOf(emptyList(), listOf(CryptoMaterial("hpke-pq", HPKE_MLKEM768_X25519_FORMAT, pq.publicKey)))) {
+            enclave.verifyWith { _, _ -> endorsing(*items.toTypedArray()) }
+            for (transport in listOf(Transport.Ehbp(), Transport.Ehbp(proxyUrl))) {
+                val error = assertFailsWith<AttestationException>("$items, $transport") { enclave.client(transport = transport) }
+                assertTrue(error.message!!.contains("no HPKE key"), error.message)
+            }
+            val client = enclave.client(transport = Transport.Tls)
+            assertEquals(items, client.lastVerificationAttempt().facts!!.cryptoMaterial.drop(1))
+            client.execute(client.get()).close()
+        }
+        assertEquals(0, proxy.requestCount)
+        assertEquals(0, atEnclave.received.count { it.sealed })
+    }
+
+    @Test
+    fun aPostQuantumKeyInAnotherFormatIsRefusedWithEitherTransport() = test {
         val hybrid = SealingKey(hybrid = true).publicKey
         val cases = mapOf(
             "hpke-pq in the X25519 format" to listOf(
@@ -446,7 +465,6 @@ class EhbpClientTest {
                 CryptoMaterial("hpke", HPKE_X25519_FORMAT, key.publicKey),
                 CryptoMaterial("hpke-pq", "https://tinfoil.sh/key/other-hpke/v1", hybrid),
             ),
-            "no hpke item" to listOf(CryptoMaterial("hpke-pq", HPKE_MLKEM768_X25519_FORMAT, hybrid)),
         )
         for ((name, items) in cases) {
             enclave.verifyWith { _, _ -> endorsing(*items.toTypedArray()) }

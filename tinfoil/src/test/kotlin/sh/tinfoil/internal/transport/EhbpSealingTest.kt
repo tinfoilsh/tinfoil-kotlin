@@ -124,6 +124,10 @@ class EhbpSealingTest {
             val error = assertFailsWith<AttestationException>("$item") { EhbpSealing.sealingKeyOf(facts(hpke, item)) }
             assertTrue(error.message!!.contains("hpke-pq"), error.message)
         }
+
+        // Without an hpke key there is nothing to seal to, even with an
+        // hpke-pq key.
+        assertFailsWith<AttestationException> { EhbpSealing.sealingKeyOf(facts(pq)) }
     }
 
     private fun CryptoMaterial.copy(format: String = this.format, data: String = this.data) = CryptoMaterial(id, format, data)

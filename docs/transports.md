@@ -36,13 +36,14 @@ when there is one, and to the `hpke` key otherwise; `VerifiedFacts.hpkePqPublicK
 gives the `hpke-pq` key. The key and the KEM are never chosen from the
 enclave's EHBP key discovery, which the client does not use.
 
-A document without an `hpke` item, one whose `hpke` item is in any other
-format, and one whose `hpke-pq` item is in any format but MLKEM768-X25519
-fail verification with an `AttestationException`, whichever transport the
-client uses. With `Transport.Ehbp`, a hybrid key that the client would seal
-to and whose ML-KEM-768 part fails the encapsulation key check of FIPS 203
-Section 7.2 is an `AttestationException` too, raised before anything is
-sealed; a refused `hpke-pq` key is never a reason to seal to the `hpke` key
+A document whose `hpke` item is in any other format, or whose `hpke-pq`
+item is in any format but MLKEM768-X25519, fails verification with an
+`AttestationException`, whichever transport the client uses. With
+`Transport.Ehbp`, a document without an `hpke` item, whether or not it has an
+`hpke-pq` item, is an `AttestationException` too, since there is then no key
+to seal to; `Transport.Tls` does not need one. So is a hybrid key that the
+client would seal to and whose ML-KEM-768 part fails the encapsulation key
+check of FIPS 203 Section 7.2, raised before anything is sealed; a refused `hpke-pq` key is never a reason to seal to the `hpke` key
 instead. Both KEMs are implemented by Bouncy Castle, in Java, so every
 supported Android version (API level 29 and later) can seal to either key.
 

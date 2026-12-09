@@ -20,6 +20,7 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 import kotlin.test.assertNotEquals
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
@@ -230,14 +231,6 @@ class AttestorTest {
                     CryptoMaterial("hpke", "https://tinfoil.sh/key/other/v1", "00"),
                 ),
             ),
-            "no HPKE key" to verification(fingerprint, clock().plusSeconds(60), hpkePublicKey = null),
-            "only a post-quantum HPKE key" to verification(
-                fingerprint, clock().plusSeconds(60),
-                cryptoMaterial = listOf(
-                    CryptoMaterial("tls", TLS_KEY_FORMAT, fingerprint),
-                    CryptoMaterial("hpke-pq", hybridFormat, "00"),
-                ),
-            ),
             "a post-quantum HPKE key in the X25519 format" to verification(
                 fingerprint, clock().plusSeconds(60),
                 cryptoMaterial = listOf(
@@ -292,6 +285,18 @@ class AttestorTest {
         val facts = attestor().attest("enclave.example", pin).verifiedFacts!!
         assertEquals("00", facts.hpkePublicKey)
         assertEquals("01", facts.hpkePqPublicKey)
+
+        // Without an HPKE key, with a post-quantum one or without: TLS needs
+        // neither, and sealing refuses it later.
+        for (pq in listOf(emptyList(), listOf(CryptoMaterial("hpke-pq", hybridFormat, "01")))) {
+            verifier.verify = { _, _, _ ->
+                verification(
+                    fingerprint, clock().plusSeconds(60),
+                    cryptoMaterial = listOf(CryptoMaterial("tls", TLS_KEY_FORMAT, fingerprint)) + pq,
+                )
+            }
+            assertNull(attestor().attest("enclave.example", pin).verifiedFacts!!.hpkePublicKey)
+        }
     }
 
     @Test
