@@ -9,12 +9,16 @@ import okhttp3.Dispatcher
 import okhttp3.EventListener
 import okhttp3.HttpUrl
 import okhttp3.Interceptor
+import okhttp3.MediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okhttp3.ResponseBody
 import okio.Buffer
+import okio.BufferedSource
+import okio.ForwardingSource
 import okio.Sink
 import okio.Timeout
 import okio.buffer
@@ -22,6 +26,7 @@ import sh.tinfoil.AttestationException
 import sh.tinfoil.ConfigurationException
 import sh.tinfoil.CryptoMaterial
 import sh.tinfoil.SessionRecoveryToken
+import sh.tinfoil.TinfoilException
 import sh.tinfoil.TransportMode
 import sh.tinfoil.VerifiedFacts
 import sh.tinfoil.ehbp.client.Transport
@@ -29,8 +34,10 @@ import sh.tinfoil.ehbp.client.newTransportWithIdentity
 import sh.tinfoil.ehbp.identity.Identity
 import sh.tinfoil.ehbp.identity.fromPublicKeyHex
 import sh.tinfoil.ehbp.identity.isKeyConfigError
+import sh.tinfoil.ehbp.protocol.Code
 import sh.tinfoil.ehbp.protocol.EncapsulatedKeyHeader
 import sh.tinfoil.ehbp.protocol.ResponseNonceHeader
+import sh.tinfoil.ehbp.protocol.codeOf
 import sh.tinfoil.internal.verification.Attestor
 import sh.tinfoil.internal.verification.HpkeKeyFormat
 import java.io.IOException
@@ -462,7 +469,7 @@ internal class EhbpTransport(
                 // request if and only if it carries the header, whatever
                 // its status.
                 if (sealed && returned.header(ResponseNonceHeader) != null) {
-                    returned = returned.proven()
+                    returned = returned.proven().authenticatedAsRead()
                     response = returned
                 }
                 // The sealing client is this request's alone, so its token
@@ -473,7 +480,7 @@ internal class EhbpTransport(
             } catch (e: Throwable) {
                 response?.closeQuietly()
                 finished(this)
-                throw e
+                throw if (e is IOException) classifyEhbp(e) else e
             }
         }
 
@@ -551,6 +558,52 @@ internal class EhbpTransport(
         // answers; a call's own timeout bounds the whole exchange.
         const val READ_TIMEOUT_MINUTES = 10L
     }
+}
+
+/**
+ * [failure] as an [AttestationException], with [failure] as its cause, when
+ * it reports that a sealed response failed EHBP's authentication: a response
+ * nonce that is missing, repeated or invalid, or a piece of the body that
+ * does not decrypt or that breaks the framing's bounds. Such a response may
+ * not come from the attested key, so it fails closed, and is not sent again.
+ *
+ * Any other failure is returned as it is: a body that ends early, which the
+ * network can cause, a cancellation, which is the caller's, and a key that
+ * the enclave no longer holds, which [EhbpTransport.keyRejection] finds.
+ */
+internal fun classifyEhbp(failure: IOException): IOException {
+    if (failure is TinfoilException) {
+        return failure
+    }
+    return when (codeOf(failure)) {
+        Code.MissingResponseNonce, Code.InvalidResponseNonce, Code.DuplicateResponseNonce,
+        Code.AEADDecryptFailed, Code.ChunkTooLarge, Code.SequenceOverflow ->
+            AttestationException("the sealed response failed authentication: ${failure.message}", cause = failure)
+        else -> failure
+    }
+}
+
+/** This response, whose body fails a read as [classifyEhbp] classifies the failure. */
+private fun Response.authenticatedAsRead(): Response {
+    val opened = body ?: return this
+    return newBuilder().body(AuthenticatedBody(opened)).build()
+}
+
+private class AuthenticatedBody(private val opened: ResponseBody) : ResponseBody() {
+    private val source: BufferedSource = object : ForwardingSource(opened.source()) {
+        override fun read(sink: Buffer, byteCount: Long): Long =
+            try {
+                super.read(sink, byteCount)
+            } catch (e: IOException) {
+                throw classifyEhbp(e)
+            }
+    }.buffer()
+
+    override fun contentType(): MediaType? = opened.contentType()
+
+    override fun contentLength(): Long = opened.contentLength()
+
+    override fun source(): BufferedSource = source
 }
 
 /** A call that can say which session recovery token its response has. */
