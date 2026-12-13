@@ -57,7 +57,7 @@ internal object GatewayRequest {
     const val MAX_BODY_BYTES: Long = UserCacheSecret.MAX_BODY_BYTES
 
     private const val CACHE_SALT_DOMAIN = "tinfoil/client-cache-salt/v2"
-    private const val CACHE_ROUTE_DOMAIN = "tinfoil/client-cache-route/v2"
+    private const val CACHE_ROUTE_DOMAIN = "tinfoil/client-cache-route/v3"
     private const val HMAC = "HmacSHA256"
     private const val HASH_BYTES = 32
 
@@ -66,8 +66,14 @@ internal object GatewayRequest {
     private const val SECRET = 1
     private const val SALT = 2
     private const val INSTRUCTIONS = 3
-    private val NAMES = arrayOf("model", UserCacheSecret.FIELD, CACHE_SALT_FIELD, "instructions", "messages", "input", "prompt")
-    private val PROMPTS = 4..6
+    private const val MESSAGES = 4
+    private const val INPUT = 5
+    private const val PROMPT = 6
+    private const val PROMPT_CACHE_KEY = 7
+    private const val TOOLS = 8
+    private val NAMES = arrayOf(
+        "model", UserCacheSecret.FIELD, CACHE_SALT_FIELD, "instructions", "messages", "input", "prompt", "prompt_cache_key", "tools",
+    )
 
     /**
      * [request], ready to route. [secret] is the client's cache secret.
@@ -87,9 +93,10 @@ internal object GatewayRequest {
      * - on a path whose prompts are cached, its `user_cache_secret` member
      *   is removed and `cache_salt` is set to a salt that is derived from
      *   that secret, or from [secret] when the body has none, and from the
-     *   request's bearer token; and [CACHE_PREFIX_HEADER] is set from the
-     *   start of the prompt, under a key that is derived the same way. So
-     *   on such a request the secret itself is not sent, to anyone.
+     *   request's bearer token; and [CACHE_PREFIX_HEADER] is set from what
+     *   [CachePrefix] covers of the request, under a key that is derived
+     *   the same way, or removed for a request that has no prefix. So on
+     *   such a request the secret itself is not sent, to anyone.
      *
      * A JSON value that is not an object is sent as it is, and names no
      * model. A multipart upload without [MODEL_HEADER] is read to find its
@@ -160,7 +167,7 @@ internal object GatewayRequest {
             val scope = CacheScope.derive(
                 secret = bodySecret.ifEmpty { secret },
                 authorization = request.headers("Authorization").firstOrNull().orEmpty(),
-                promptHead = scan.promptHead(),
+                prefixInput = scan.prefixInput(UserCacheSecret.pathOf(request.url)),
             )
             splices = scan.scoped(scope.salt)
             cachePrefix = scope.prefix
@@ -295,39 +302,17 @@ internal object GatewayRequest {
         fun string(name: Int): String? =
             if (count[name] == 0) null else JsonObjectText.string(text, valueStart[name], valueEnd[name])
 
+        /** The value of the last member [name], or null if there is none. */
+        private fun span(name: Int): Span? = if (count[name] == 0) null else Span(valueStart[name], valueEnd[name])
+
         /**
-         * The part of the prompt that the later turns of a conversation
-         * share, as the caller wrote it: the instructions, if they are a
-         * non-empty string; else, of the first of `messages`, `input` and
-         * `prompt` that has one, the first element of an array or the whole
-         * of any other value but null.
+         * The bytes that the cache prefix of a request to [path] is the
+         * keyed hash of, or null for a request that has none; see
+         * [CachePrefix.input].
          */
-        fun promptHead(): ByteArray? {
-            if (!string(INSTRUCTIONS).isNullOrEmpty()) {
-                return text.copyOfRange(valueStart[INSTRUCTIONS], valueEnd[INSTRUCTIONS])
-            }
-            for (name in PROMPTS) {
-                if (count[name] == 0) {
-                    continue
-                }
-                val start = valueStart[name]
-                val end = valueEnd[name]
-                if (end - start == NULL.size && NULL.indices.all { text[start + it] == NULL[it] }) {
-                    continue
-                }
-                if (text[start] != '['.code.toByte()) {
-                    return text.copyOfRange(start, end)
-                }
-                var first: ByteArray? = null
-                JsonObjectText.elements(text, start, end) { elementStart, elementEnd ->
-                    if (first == null) {
-                        first = text.copyOfRange(elementStart, elementEnd)
-                    }
-                }
-                first?.let { return it }
-            }
-            return null
-        }
+        fun prefixInput(path: String): ByteArray? = CachePrefix.input(
+            text, path, span(PROMPT_CACHE_KEY), span(TOOLS), span(MESSAGES), span(INSTRUCTIONS), span(INPUT), span(PROMPT),
+        )
 
         /**
          * The changes that take the cache secret out of the text and put
@@ -376,27 +361,28 @@ internal object GatewayRequest {
     internal class CacheScope(
         /** The `cache_salt` member's value, as a JSON string. */
         val salt: ByteArray,
-        /** The value of [CACHE_PREFIX_HEADER], or the empty string for a request without a prompt. */
+        /** The value of [CACHE_PREFIX_HEADER], or the empty string for a request that has no prefix. */
         val prefix: String,
     ) {
         internal companion object {
             /**
              * The scope for [secret], the API key in [authorization] and
-             * the start of the prompt.
+             * [prefixInput], what the request's prefix covers, which is
+             * null for a request that has no prefix.
              *
              * The salt is HKDF-SHA-256 of the secret, salted with the API
              * key, so that neither can be worked out from it and each API
              * key has caches of its own. The prefix is an HMAC-SHA-256 of
-             * the start of the prompt under a second key that is derived
-             * the same way, so that the gateway, which sees it, learns
-             * only whether two requests of one user start alike.
+             * [prefixInput] under a second key that is derived the same
+             * way, so that the gateway, which sees it, learns only whether
+             * two requests of one user start alike.
              */
-            fun derive(secret: String, authorization: String, promptHead: ByteArray?): CacheScope {
+            fun derive(secret: String, authorization: String, prefixInput: ByteArray?): CacheScope {
                 val key = secret.toByteArray(Charsets.UTF_8)
                 val apiKey = bearerCredential(authorization).toByteArray(Charsets.UTF_8)
                 val salt = Base64.getUrlEncoder().withoutPadding().encodeToString(hkdf(key, apiKey, CACHE_SALT_DOMAIN))
-                val prefix = promptHead?.let { head ->
-                    hmac(hkdf(key, apiKey, CACHE_ROUTE_DOMAIN), head).joinToString("") { "%02x".format(it) }
+                val prefix = prefixInput?.let { input ->
+                    hmac(hkdf(key, apiKey, CACHE_ROUTE_DOMAIN), input).joinToString("") { "%02x".format(it) }
                 }
                 return CacheScope("\"$salt\"".toByteArray(Charsets.US_ASCII), prefix.orEmpty())
             }
@@ -429,7 +415,6 @@ internal object GatewayRequest {
 
     private const val LONG_S = '\u017f'
     private const val KELVIN = '\u212a'
-    private val NULL = "null".toByteArray(Charsets.US_ASCII)
     private val EMPTY = ByteArray(0)
     private const val COMMA = ','.code.toByte()
     private const val SPACE = ' '.code.toByte()

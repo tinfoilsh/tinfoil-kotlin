@@ -206,11 +206,10 @@ internal class UserCacheSecret private constructor(
         fun resolve(explicit: String?, process: ProcessSecret = PROCESS): UserCacheSecret = of(explicit) ?: process.get()
 
         /** Whether [url]'s path is one whose bodies take the member. */
-        fun isEligible(url: HttpUrl): Boolean {
-            // The path as the server reads it, with its escapes decoded.
-            val path = url.pathSegments.joinToString("/", prefix = "/")
-            return ELIGIBLE_PATHS.any(path::endsWith)
-        }
+        fun isEligible(url: HttpUrl): Boolean = ELIGIBLE_PATHS.any(pathOf(url)::endsWith)
+
+        /** [url]'s path as the server reads it, with its escapes decoded. */
+        fun pathOf(url: HttpUrl): String = url.pathSegments.joinToString("/", prefix = "/")
 
         private fun isWellFormed(text: String): Boolean {
             var i = 0

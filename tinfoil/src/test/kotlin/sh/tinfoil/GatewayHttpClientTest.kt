@@ -21,6 +21,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.mockwebserver.MockResponse
 import okio.BufferedSink
+import sh.tinfoil.internal.gateway.CachePrefix
 import sh.tinfoil.internal.gateway.GatewayCatalog
 import sh.tinfoil.internal.gateway.GatewayPolicy
 import sh.tinfoil.internal.gateway.GatewayRouter
@@ -460,7 +461,7 @@ class GatewayHttpClientTest {
 
         val received = gateway.received.single()
         assertEquals(
-            """{"model":"test-model","messages":[{"role":"user","content":"hello"}],"cache_salt":"$SPEC_SALT"}""",
+            """{"model":"test-model","prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"}],"cache_salt":"$SPEC_SALT"}""",
             received.text,
         )
         assertEquals(SPEC_PREFIX, received.request.getHeader("X-Tinfoil-Cache-Prefix"))
@@ -1067,13 +1068,33 @@ class GatewayHttpClientTest {
         val order = GatewayRouter.rank(replicas, SPEC_PREFIX, null)
         assertEquals("d.example:8443", order.first())
         repeat(5) { turn ->
-            val body = """{"model":"test-model","messages":[{"role":"user","content":"hello"},{"role":"assistant","content":"turn $turn"}]}"""
+            val body = """{"model":"test-model","prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"},{"role":"assistant","content":"turn $turn"}]}"""
             client.execute(client.post(body)).close()
         }
         assertEquals(List(5) { "d.example:8443" }, gateway.received.map { it.request.getHeader("X-Tinfoil-Seal") })
         assertEquals(listOf("d.example:8443"), gateway.attestationFetches, "one replica was verified, once")
         assertEquals(List(5) { SPEC_PREFIX }, gateway.received.map { it.request.getHeader("X-Tinfoil-Cache-Prefix") })
         assertEquals("https://d.example:8443", gateway.received.first().request.getHeader(ENCLAVE_URL_HEADER))
+    }
+
+    @Test
+    fun aPromptUnderTheFloorIsNotKeptOnOneReplicaAndOneAtTheFloorIs() = test {
+        val hosts = listOf("a.example", "b.example", "c.example", "d.example")
+        val client = gateway.client(catalog = { entries("m" to ("tinfoilsh/m" to hosts)) })
+        // Enough requests for a random choice to reach more than one replica.
+        val requests = 32
+        repeat(requests) { client.execute(client.post(chat())).close() }
+        assertTrue(gateway.received.all { it.request.getHeader("X-Tinfoil-Cache-Prefix") == null })
+        assertTrue(gateway.received.map { it.request.getHeader("X-Tinfoil-Seal") }.toSet().size > 1, "a short prompt goes to any replica")
+
+        gateway.received.clear()
+        repeat(requests) { client.execute(client.post(chat(prompt = "x".repeat(CachePrefix.MIN_PROMPT_BYTES)))).close() }
+        val prefix = assertNotNull(gateway.received.first().request.getHeader("X-Tinfoil-Cache-Prefix"))
+        assertEquals(
+            List(requests) { GatewayRouter.rank(hosts, prefix, null).first() },
+            gateway.received.map { it.request.getHeader("X-Tinfoil-Seal") },
+            "a long prompt goes to the replica that its prefix ranks first",
+        )
     }
 
     @Test
@@ -1386,7 +1407,7 @@ class GatewayHttpClientTest {
         val pinned = mapOf("test-model" to ModelPin("tinfoilsh/m@v1"))
         val client = gateway.client(modelPins = pinned)
         val prompt = PROMPT
-        val body = """{"model":"test-model","messages":[{"role":"user","content":"hello"},{"role":"user","content":"$prompt"}]}"""
+        val body = """{"model":"test-model","prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"},{"role":"user","content":"$prompt"}]}"""
 
         assertEquals("ok", client.execute(client.post(body)).text())
 
@@ -1408,7 +1429,7 @@ class GatewayHttpClientTest {
         gateway.intercept = { null }
         client.execute(client.post(body)).close()
         assertEquals(other, gateway.received.last().request.getHeader("X-Tinfoil-Seal"))
-        client.execute(client.post("""{"model":"test-model","messages":["another conversation"]}""")).close()
+        client.execute(client.post("""{"model":"test-model","prompt_cache_key":"another conversation","messages":[]}""")).close()
         val another = gateway.received.last().request
         assertNotEquals(SPEC_PREFIX, another.getHeader("X-Tinfoil-Cache-Prefix"))
         assertEquals(
@@ -1669,9 +1690,9 @@ class GatewayHttpClientTest {
         const val API_KEY = "test-api-key"
         const val NOT_SERVED = "is not pinned and has no valid bare tinfoil-inference/ project with replicas in the gateway catalog"
         const val PROMPT = "a-prompt-that-must-not-be-seen-on-the-wire"
-        const val SPEC_BODY = """{"model":"test-model","messages":[{"role":"user","content":"hello"}]}"""
+        const val SPEC_BODY = """{"model":"test-model","prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"}]}"""
         const val SPEC_SALT = "DpKycpNLBpMrAyjpNCVBx66rSpZVwsZJPz5Ty66bBy8"
-        const val SPEC_PREFIX = "ede1ce81b1779c5d9431ab8d3a073b06a8507da5cc3178ff385c13cef8ff02f6"
+        const val SPEC_PREFIX = "bb740d0959bbedefd64313c549e35475238b35a15920b0e05745a5e7a1895ec0"
         val JSON = "application/json".toMediaType()
     }
 }

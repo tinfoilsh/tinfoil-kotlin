@@ -202,10 +202,13 @@ public class GatewayHttpClient private constructor(
      * from the client's when the body has none or an empty one, and from
      * the request's bearer token. On those requests no secret leaves the
      * device. The header `X-Tinfoil-Cache-Prefix`, which the gateway reads
-     * to keep a conversation on one replica, is set to a keyed hash of the
-     * start of the prompt. These edits rewrite only those members in the
-     * body's text: every other byte is sent as it was given, so a number
-     * keeps all its digits.
+     * to keep a conversation on one replica, is set to a keyed hash of what
+     * Tinfoil's router keys a request on: the body's `prompt_cache_key`,
+     * and the start of its tools, of its system message and of its first
+     * user message. A request has that header only if its body has a
+     * `prompt_cache_key` or a prompt of at least 4096 bytes. These edits
+     * rewrite only those members in the body's text: every other byte is
+     * sent as it was given, so a number keeps all its digits.
      *
      * Every other request is sealed and sent as it was given, without a
      * cache scope: any other path, method or content type, and a JSON body

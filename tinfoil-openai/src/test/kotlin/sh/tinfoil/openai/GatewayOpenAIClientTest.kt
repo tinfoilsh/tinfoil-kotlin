@@ -111,7 +111,8 @@ class GatewayOpenAIClientTest {
         gateway.serve("a-model" to ("tinfoilsh/a-model" to listOf("a.example")))
         gateway.answer = { it.reply(completionJson("sealed answer")) }
         val client = client(tinfoilEvents = setOf(TinfoilEvent.WEB_SEARCH))
-        val prompt = "a-prompt-that-must-not-be-seen-on-the-wire"
+        // Long enough for the request to have a cache prefix.
+        val prompt = "a-prompt-that-must-not-be-seen-on-the-wire".repeat(100)
 
         val answer = client.openAI.chat().completions().create(params(prompt))
 
@@ -137,14 +138,16 @@ class GatewayOpenAIClientTest {
     fun anAsyncCompletionAndAStreamedOneAreOpenedAsTheyArrive() = test {
         gateway.serve("a-model" to ("tinfoilsh/a-model" to listOf("a.example", "b.example")))
         val client = client()
+        // Long enough to have a cache prefix, which keeps a conversation on one replica.
+        val conversation = params("a long prompt ".repeat(400))
         gateway.answer = { it.reply(completionJson("async")) }
-        assertEquals("async", client.openAIAsync.chat().completions().create(params()).await().choices().single().message().content().get())
+        assertEquals("async", client.openAIAsync.chat().completions().create(conversation).await().choices().single().message().content().get())
 
         val events = chunk("one") + chunk("two") + chunk("three") + "data: [DONE]\n\n"
         gateway.answer = { it.reply(events, pieces = 7).setHeader("Content-Type", "text/event-stream") }
-        val chunks = client.openAIAsync.chat().completions().createStreaming(params()).asFlow().toList()
+        val chunks = client.openAIAsync.chat().completions().createStreaming(conversation).asFlow().toList()
         assertEquals(listOf("one", "two", "three"), texts(chunks))
-        client.openAI.chat().completions().createStreaming(params()).use { stream ->
+        client.openAI.chat().completions().createStreaming(conversation).use { stream ->
             assertEquals(listOf("one", "two", "three"), texts(stream.stream().toList()))
         }
         assertEquals(3, gateway.received.count { it.sealed })

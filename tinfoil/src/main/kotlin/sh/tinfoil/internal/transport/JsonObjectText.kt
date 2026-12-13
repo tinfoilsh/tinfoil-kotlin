@@ -94,6 +94,13 @@ internal class JsonObjectText private constructor(
             Scanner(text, from, to).scanArray(visitor)
 
         /**
+         * The index after the JSON value that starts at [from], after any
+         * whitespace, in the text up to [to]; or -1 if no value starts
+         * there. What follows the value is not read.
+         */
+        fun valueEnd(text: ByteArray, from: Int, to: Int): Int = Scanner(text, from, to).valueEnd()
+
+        /**
          * Whether the name between [nameStart] and [nameEnd], as a
          * [MemberVisitor] is given them, spells [name] once its escapes are
          * decoded. [name] is ASCII.
@@ -172,6 +179,9 @@ internal class JsonObjectText private constructor(
             skipWhitespace()
             return index == size
         }
+
+        /** The index after the value at the index, or -1. */
+        fun valueEnd(): Int = if (skipValue()) index else -1
 
         fun scanArray(visitor: ElementVisitor): Boolean {
             skipWhitespace()

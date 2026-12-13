@@ -77,7 +77,7 @@ class GatewayRequestTest {
         assertEquals(SPEC_PREFIX, prepared.prefixHeader())
         assertEquals(SPEC_PREFIX, prepared.cachePrefix)
         assertEquals(
-            """{"model":"test-model","messages":[{"role":"user","content":"hello"}],"cache_salt":"$SPEC_SALT"}""",
+            """{"model":"test-model","prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"}],"cache_salt":"$SPEC_SALT"}""",
             prepared.text(),
         )
         assertEquals("test-model", prepared.model)
@@ -99,10 +99,10 @@ class GatewayRequestTest {
     fun eachApiKeyScopesItsOwnCacheAndRoutesOnItsOwnPrefix() {
         val none = prepare(SPEC_BODY, authorization = null)
         assertEquals("F2pNViQ1aUPagy4IE_5pVQqz2FJKADsdYuTEsV0tFes", none.salt())
-        assertEquals("6d350194f059c1bdffcd19f2e358da3271778924fbb6f94e382bec628e956bb1", none.prefixHeader())
+        assertEquals("153071841b8fbc30239f4c25589893c71cb4965b7d4bb05ef15ffdaa2b145d6a", none.prefixHeader())
         val other = prepare(SPEC_BODY, authorization = "Bearer other-api-key")
         assertEquals("zlArt19s_3JHN2HOFliwIKR0zrkQ7nQzPUZlMTXzmdI", other.salt())
-        assertEquals("738f56b1436674255f225aef43bcbd9689615fd94582f93b39f4445b167d5f2f", other.prefixHeader())
+        assertEquals("7abfe128bdb6a7587af0f607f068e023ac4fd39dae4764be071b53c0ddc643e7", other.prefixHeader())
         // Only the credential of a bearer token counts, whatever the case of
         // the scheme and the space around it.
         for (authorization in listOf("bearer test-api-key", "BEARER  test-api-key")) {
@@ -144,59 +144,40 @@ class GatewayRequestTest {
     @Test
     fun aSecretInTheBodyThatIsEmptyOrNotAStringLeavesTheClientsAndIsRemoved() {
         for (value in listOf("\"\"", "null", "7", "true", "[\"s\"]", "{\"s\":1}")) {
-            val prepared = prepare("""{"model":"m","user_cache_secret":$value,"messages":["a"]}""")
+            val prepared = prepare("""{"model":"m","user_cache_secret":$value,"prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"}]}""")
             assertEquals(SPEC_SALT, prepared.salt(), value)
-            assertEquals("""{"model":"m","messages":["a"],"cache_salt":"$SPEC_SALT"}""", prepared.text(), value)
-            assertEquals("83f42d3ecd29806af05a44714b16d9fa00ad01c87d7edacab9ddd7c13e7cf782", prepared.prefixHeader(), value)
+            assertEquals(
+                """{"model":"m","prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"}],"cache_salt":"$SPEC_SALT"}""",
+                prepared.text(),
+                value,
+            )
+            assertEquals(SPEC_PREFIX, prepared.prefixHeader(), value)
         }
     }
 
     @Test
     fun theSecretIsDecodedAsJsonBeforeItIsUsed() {
-        val escaped = prepare("""{"model":"m","user_cache_secret":"s\u00e9cr\ud83d\ude00et \"q\"","messages":[{"n":12345678901234567890}]}""")
+        val escaped = prepare("""{"model":"m","user_cache_secret":"s\u00e9cr\ud83d\ude00et \"q\"","prompt_cache_key":"k","messages":[{"n":12345678901234567890}]}""")
         assertEquals("BZqxEVliBjlwolbN3TQ8F56iSRu-nqe1us2BC7aLGjI", escaped.salt())
-        assertEquals("1159731e7c8af5241ed551c3152951f8cb724679f6ab47c845e4f4c5678d6b4a", escaped.prefixHeader())
-        assertEquals("""{"model":"m","messages":[{"n":12345678901234567890}],"cache_salt":"BZqxEVliBjlwolbN3TQ8F56iSRu-nqe1us2BC7aLGjI"}""", escaped.text())
-        // The same secret, written without escapes.
-        val literal = prepare("{\"model\":\"m\",\"user_cache_secret\":\"s\u00e9cr\ud83d\ude00et \\\"q\\\"\",\"messages\":[{\"n\":12345678901234567890}]}")
-        assertEquals(escaped.salt(), literal.salt())
-        // Half of a surrogate pair decodes to the replacement character.
-        val lone = prepare("""{"model":"m","user_cache_secret":"\ud800x","messages":["a"]}""")
-        assertEquals("Nc6FhbixNoj6_fAiw4jaBnYGPQI0UDbvuKZOBpbp_34", lone.salt())
-        assertEquals("7bb30c92e7144dbf73069a4cf3c69aeb93827b4414087500e7ca698044770913", lone.prefixHeader())
-        assertEquals(lone.salt(), prepare("""{"model":"m","user_cache_secret":"\ufffdx"}""").salt())
-        // The client's own secret is used as UTF-8.
-        val client = prepare("""{"model":"m","inst\u0072uctions":"esc\u0061ped","messages":["a"]}""", secret = "s\u00e9cret-\u00fc", authorization = "Bearer k")
-        assertEquals("hcadFQxoT8ptw2l0i7UnzviSO9XismSdTAaNP84lK1Q", client.salt())
-        assertEquals("152dd363873d93be977a041dae23e8cce7a3aa6b249ab61f2eda02892328e10f", client.prefixHeader())
-    }
-
-    @Test
-    fun thePrefixIsKeyedOnTheStartOfThePromptAsItIsWritten() {
-        val prefixes = mapOf(
-            """{ "model" : "m", "messages" : [ { "role" : "user",  "content" : "hi" } , {"role":"assistant","content":"x"} ] }""" to
-                "271f023a775e57519eab1900580f02d9c14a83a96ece16c9f8941aea4809c4d1",
-            """{"model":"m","instructions":"be brief","input":"hello"}""" to "2c8e4cb6c395b82c4f360fefd2c37f75e3ada6f53fb5786e55365230b66edfbb",
-            """{"model":"m","instructions":"","input":"hello"}""" to "c41b7b094a1efbc22bafbaff5c1b848a74d9165a5a56900436ff31a67275910b",
-            """{"model":"m","instructions":null,"input":[{"role":"user","content":"a"}]}""" to
-                "a00e8943e22f390f35889ba11b702c2e2c1780523b6052117115afbdbd40dd4a",
-            """{"model":"m","messages":[],"prompt":"once upon a time"}""" to "d1161ed8521cea30012ac19609809237be04c32b8babc4afac17d00cccd3f21d",
-            """{"model":"m","messages":null,"input":null,"prompt":["a","b"]}""" to "83f42d3ecd29806af05a44714b16d9fa00ad01c87d7edacab9ddd7c13e7cf782",
-            """{"model":"m","messages":[1],"messages":[ "last" ]}""" to "bc36f4a3839a6ce7a3b6a5d253860136a8c7cb8fffd8f9dd031fbcaeddbc944a",
-            """{"model":"m","user_cache_secret":7,"messages":{"not":"an array"}}""" to "76f4704bbae620fd7867308b72841c201305640eb221df32c496c65f05d9b702",
-            """{"model":"m","user_cache_secret":null,"input":"x"}""" to "2a12b7a9e0565c8ea00062aa1c4904265464aa24213a11d2422b78e99645d2d6",
-            """{"model":"m","prompt":{"a":[1,2]},"input":[]}""" to "0db35870c167f76fbf99234c980392e39790136eaf51cbb52a4638098e9157af",
-            """{"model":"m","messages":[[1,[2]],3]}""" to "92163c7f6a53e949b5f7538d21fe525837d91c8282d4e65f2d03d25686108d41",
-            """{"model":"m","instructions":7,"messages":[ null ]}""" to "95d83385315d109a83525fdad878ffcb03c508550f5ce25f017ad61471b4963d",
+        assertEquals("f986837d2a729a85c911f9a1a2fb2cf90ccb553745da7d41f9f0f65fa1c51c38", escaped.prefixHeader())
+        assertEquals(
+            """{"model":"m","prompt_cache_key":"k","messages":[{"n":12345678901234567890}],"cache_salt":"BZqxEVliBjlwolbN3TQ8F56iSRu-nqe1us2BC7aLGjI"}""",
+            escaped.text(),
         )
-        for ((body, prefix) in prefixes) {
-            val prepared = prepare(body)
-            assertEquals(prefix, prepared.prefixHeader(), body)
-            assertEquals(SPEC_SALT, prepared.salt(), body)
-        }
-        for (body in listOf("""{"model":"m"}""", """{"model":"m","messages":[],"input":null}""", """{"model":"m","instructions":""}""")) {
-            assertNull(prepare(body).prefixHeader(), body)
-        }
+        // The same secret, written without escapes.
+        val literal = prepare("{\"model\":\"m\",\"user_cache_secret\":\"s\u00e9cr\ud83d\ude00et \\\"q\\\"\",\"prompt_cache_key\":\"k\",\"messages\":[{\"n\":12345678901234567890}]}")
+        assertEquals(escaped.salt(), literal.salt())
+        assertEquals(escaped.prefixHeader(), literal.prefixHeader())
+        // Half of a surrogate pair decodes to the replacement character.
+        val lone = prepare("""{"model":"m","user_cache_secret":"\ud800x","prompt_cache_key":"k","messages":["a"]}""")
+        assertEquals("Nc6FhbixNoj6_fAiw4jaBnYGPQI0UDbvuKZOBpbp_34", lone.salt())
+        assertEquals("043772b6a69b144c17bef600db6830a5b37281338484768eb4c3e527b488db19", lone.prefixHeader())
+        assertEquals(lone.salt(), prepare("""{"model":"m","user_cache_secret":"\ufffdx"}""").salt())
+        // The client's own secret is used as UTF-8, and a member is read
+        // by its name and its value as they are once decoded.
+        val client = prepare("""{"model":"m","prompt_cache_k\u0065y":"esc\u0061ped","messages":["a"]}""", secret = "s\u00e9cret-\u00fc", authorization = "Bearer k")
+        assertEquals("hcadFQxoT8ptw2l0i7UnzviSO9XismSdTAaNP84lK1Q", client.salt())
+        assertEquals("c9bd22c2ff8986d8df461a878a0e2755058c945ce09cb41e7b0c31ad6882caa1", client.prefixHeader())
     }
 
     @Test
@@ -741,9 +722,9 @@ class GatewayRequestTest {
 
     private companion object {
         const val SECRET = "test-secret"
-        const val SPEC_BODY = """{"model":"test-model","messages":[{"role":"user","content":"hello"}]}"""
+        const val SPEC_BODY = """{"model":"test-model","prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"}]}"""
         const val SPEC_SALT = "DpKycpNLBpMrAyjpNCVBx66rSpZVwsZJPz5Ty66bBy8"
-        const val SPEC_PREFIX = "ede1ce81b1779c5d9431ab8d3a073b06a8507da5cc3178ff385c13cef8ff02f6"
+        const val SPEC_PREFIX = "bb740d0959bbedefd64313c549e35475238b35a15920b0e05745a5e7a1895ec0"
         val JSON = "application/json".toMediaType()
     }
 }
