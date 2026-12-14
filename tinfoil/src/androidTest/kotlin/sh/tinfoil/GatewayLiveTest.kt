@@ -52,9 +52,13 @@ class GatewayLiveTest {
 
     private fun live(block: suspend () -> Unit) = runBlocking { withTimeout(240.seconds) { block() } }
 
+    // The cache key gives the request a cache prefix, which a prompt this short does not have by itself.
     private fun chat(client: GatewayHttpClient, model: String): Request = Request.Builder()
         .url(client.baseUrl.resolve("v1/chat/completions")!!)
-        .post("""{"model":"$model","messages":[{"role":"user","content":"hello"}],"max_tokens":8}""".toRequestBody("application/json".toMediaType()))
+        .post(
+            """{"model":"$model","prompt_cache_key":"live-test","messages":[{"role":"user","content":"hello"}],"max_tokens":8}"""
+                .toRequestBody("application/json".toMediaType()),
+        )
         .build()
 
     @Test
