@@ -549,6 +549,60 @@ class GatewayHttpClientTest {
     }
 
     @Test
+    fun noMoreReplicasThatTheGatewayNamesAreKeptThanTheLimitAndOneThatIsLetGoIsLetGoForEveryCaller() = test {
+        // The gateway has one replica of its own for each model.
+        gateway.selection = { asked -> gateway.selected("r-${asked.model}.example", project = "tinfoil-inference/shared") }
+        val client = gateway.client(modelPins = emptyMap())
+        val other = "Bearer another-api-key"
+        // Two callers have the first replica.
+        client.execute(client.post(chat(model = "m1"))).close()
+        client.execute(client.post(chat(model = "m1"), authorization = other)).close()
+        for (number in 2..GatewayRouter.MAX_REPLICAS) {
+            client.ensureVerified("m$number")
+        }
+        assertEquals(GatewayRouter.MAX_REPLICAS, client.replicas().size)
+        assertEquals(GatewayRouter.MAX_REPLICAS, gateway.verifications)
+        assertEquals(2, gateway.selections.count { it.model == "m1" })
+
+        // One replica more than the client keeps: the one that was used
+        // least recently is let go.
+        client.ensureVerified("m${GatewayRouter.MAX_REPLICAS + 1}")
+        assertEquals(GatewayRouter.MAX_REPLICAS, client.replicas().size)
+        assertFalse("r-m1.example" in client.replicas().map { it.host })
+
+        // It is gone for both of its callers: each asks the gateway again,
+        // and the replica is verified again, once, from the document that
+        // comes with the first answer.
+        client.execute(client.post(chat(model = "m1"))).close()
+        client.execute(client.post(chat(model = "m1"), authorization = other)).close()
+        assertEquals(4, gateway.selections.count { it.model == "m1" })
+        assertEquals(2, gateway.verified.count { it.first == "r-m1.example" })
+        assertEquals(emptyList(), gateway.attestationFetches)
+        assertEquals(GatewayRouter.MAX_REPLICAS, client.replicas().size)
+    }
+
+    @Test
+    fun aReplicaThatFailedKeepsItsEntryWithinTheLimitAndIsLetGoLikeAnyOther() = test {
+        gateway.selection = { asked -> gateway.selected("r-${asked.model}.example", project = "tinfoil-inference/shared") }
+        gateway.endorse = { replica, _ -> if (replica == "r-m1.example") gateway.refuse() else gateway.endorsement(replica) }
+        val client = gateway.client(modelPins = emptyMap())
+        assertFailsWith<AttestationException> { client.ensureVerified("m1") }
+        for (number in 2..GatewayRouter.MAX_REPLICAS) {
+            client.ensureVerified("m$number")
+        }
+        // The replica that failed has its entry, with its failure, among the others.
+        assertEquals(GatewayRouter.MAX_REPLICAS, client.replicas().size)
+        val failed = client.replicas().single { it.host == "r-m1.example" }
+        assertNull(failed.current)
+        assertNull(failed.lastAttempt.report)
+
+        // It was used least recently, so it is the one that is let go.
+        client.ensureVerified("m${GatewayRouter.MAX_REPLICAS + 1}")
+        assertEquals(GatewayRouter.MAX_REPLICAS, client.replicas().size)
+        assertFalse("r-m1.example" in client.replicas().map { it.host })
+    }
+
+    @Test
     fun reverifyAsksTheGatewayForAnotherReplicaWhenOneLosesItsVerification() = test {
         gateway.serve("m" to ("tinfoilsh/m" to listOf("first.example", "second.example")))
         val client = gateway.client()

@@ -125,10 +125,12 @@ no request asks for them. `reverify` verifies again the replica that
 on to another replica, which it asks the gateway for, as `ensureVerified`
 then does; any other failure keeps the replica's verification while it is
 valid, and is thrown. `replicas()` returns an entry for each replica that
-the client has tried to verify, with its host, which is the label that the
-gateway names it by, the models requested through it, its `current`
-verification, which follows the rule of `currentVerification()` for that
-replica, and its `lastAttempt`.
+the client has tried to verify and still keeps, with its host, which is the
+label that the gateway names it by, the models requested through it, its
+`current` verification, which follows the rule of `currentVerification()`
+for that replica, and its `lastAttempt`. The client keeps the 256 replicas
+that it used last, failed ones included; one that it lets go is let go for
+every caller, and is verified again before it is used again.
 
 A caller can choose the replicas itself, with the `catalog` option: a
 function that returns, for each model, its project or repository and its

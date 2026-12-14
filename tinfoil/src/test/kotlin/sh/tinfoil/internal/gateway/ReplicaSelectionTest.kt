@@ -223,6 +223,29 @@ class ReplicaSelectionTest {
     }
 
     @Test
+    fun aReplicaThatIsGivenUpIsForgottenForEveryCaller() {
+        val replicas = CallerReplicas()
+        val first = Caller("m", "Bearer one")
+        val second = Caller("m", "Bearer two")
+        val third = Caller("n", "Bearer one")
+        replicas.learn(first, replica(0))
+        replicas.learn(first, replica(1))
+        replicas.learn(second, replica(1))
+        replicas.learn(second, replica(2))
+        replicas.learn(third, replica(1))
+
+        replicas.forget(replica(1))
+
+        assertEquals(listOf(replica(0)), replicas.of(first))
+        assertEquals(listOf(replica(2)), replicas.of(second))
+        assertEquals(emptyList(), replicas.of(third))
+        // The caller that is left without a replica takes no place: with
+        // as many others as fill the table, the first is still kept.
+        (3..CallerReplicas.MAX_CALLERS).forEach { replicas.learn(Caller("m", "Bearer key-$it"), replica(0)) }
+        assertEquals(listOf(replica(0)), replicas.of(first))
+    }
+
+    @Test
     fun noMoreCallersAreKeptThanTheLimitAndANewOneTakesThePlaceOfTheOneKeptLongest() {
         val replicas = CallerReplicas()
         val first = Caller("m", "")

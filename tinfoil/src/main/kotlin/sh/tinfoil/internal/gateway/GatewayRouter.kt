@@ -774,13 +774,15 @@ internal class GatewayRouter private constructor(
      * The replica that is kept for [key], or a new one, which has verified
      * nothing yet, held for the caller.
      *
-     * No more than [MAX_REPLICAS] are kept: when there are more, those that
-     * no one is using are let go, the least recently used first. One that
-     * is in use is never let go, so the client can keep more for as long as
-     * that many are in use at once, which its callers bound.
+     * No more than [MAX_REPLICAS] are kept, whether they verified or
+     * failed: when there are more, those that no one is using are let go,
+     * the least recently used first, for every caller that the gateway
+     * named them for. One that is in use is never let go, so the client can
+     * keep more for as long as that many are in use at once, which its
+     * callers bound.
      */
     private fun replica(key: ReplicaKey): Replica {
-        val evicted = ArrayList<Replica>()
+        val evicted = ArrayList<Pair<ReplicaKey, Replica>>()
         val replica = synchronized(lock) {
             if (closed) {
                 throw closedError()
@@ -789,15 +791,18 @@ internal class GatewayRouter private constructor(
             held.users++
             val eldest = replicas.entries.iterator()
             while (replicas.size > MAX_REPLICAS && eldest.hasNext()) {
-                val candidate = eldest.next().value
-                if (candidate.users == 0) {
+                val candidate = eldest.next()
+                if (candidate.value.users == 0) {
                     eldest.remove()
-                    evicted += candidate
+                    evicted += Pair(candidate.key, candidate.value)
                 }
             }
             held
         }
-        evicted.forEach { it.connection.close() }
+        for ((evictedKey, evictedReplica) in evicted) {
+            named?.forget(evictedKey)
+            evictedReplica.connection.close()
+        }
         return replica
     }
 

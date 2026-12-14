@@ -183,6 +183,26 @@ internal class CallerReplicas {
         }
     }
 
+    /**
+     * Drops [replica] from the replicas that are known for every caller. A
+     * caller that is left without a replica takes no place.
+     */
+    @Synchronized
+    fun forget(replica: ReplicaKey) {
+        val callers = known.entries.iterator()
+        while (callers.hasNext()) {
+            val caller = callers.next()
+            if (replica in caller.value) {
+                val rest = caller.value - replica
+                if (rest.isEmpty()) {
+                    callers.remove()
+                } else {
+                    caller.setValue(rest)
+                }
+            }
+        }
+    }
+
     internal companion object {
         /** How many callers' replicas a client keeps. */
         const val MAX_CALLERS: Int = 1024

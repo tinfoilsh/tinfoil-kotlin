@@ -247,7 +247,8 @@ public class GatewayHttpClient private constructor(
      * The client keeps the verifications and the connections of the 256
      * replicas that it used last, and of any other that is in use: a
      * replica is in use until the response of every request to it is
-     * closed, so close each response.
+     * closed, so close each response. A replica that it lets go is let go
+     * for every caller, and is verified again before it is used again.
      *
      * A response without a body of its own to seal is not authenticated:
      * an error status that the gateway answers by itself is returned as it
