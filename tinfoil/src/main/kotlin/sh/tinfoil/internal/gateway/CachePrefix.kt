@@ -20,21 +20,11 @@ internal class Span(val start: Int, val end: Int)
  *
  * The values are read where they lie, in a text that the strict scanner has
  * accepted as one JSON object, and nesting is followed with a stack of its
- * own rather than the thread's. Nothing of a value is copied but what the
- * window takes, so a long prompt costs a scan and no memory.
+ * own rather than the thread's. Nothing of a value is copied but its names
+ * and what the window takes, so a long prompt costs a scan and no memory.
  */
 internal class CachePrefix private constructor(private val text: ByteArray) {
-    /** Told of the names and the scalars of a value, in the order in which flattening writes them. Each answers whether to go on. */
-    private interface Visitor {
-        fun name(name: ByteArray): Boolean
-
-        fun string(value: Span): Boolean
-
-        /** A number or a boolean, which is written as the text spells it. */
-        fun token(value: Span): Boolean
-    }
-
-    /** What is still to be visited of a value. */
+    /** What is still to be flattened of a value. */
     private sealed interface Pending
 
     private class Value(val span: Span) : Pending
@@ -50,18 +40,21 @@ internal class CachePrefix private constructor(private val text: ByteArray) {
     private class Elements(var at: Int, val outer: Elements?) : Pending
 
     /**
-     * Tells [visitor] of the value at [span]: an array's elements in order,
-     * and an object's members in the ascending byte order of their names,
-     * each name before its value, where the last of the members that share a
-     * name is the one that counts. Of an object, only the [maxMembers] with
-     * the least names are visited. It stops when [visitor] says so.
+     * Flattens the value at [span] into [window], as far as it has room: an
+     * array's elements in order, and an object's members in the ascending
+     * byte order of their names, each name before its value, where the last
+     * of the members that share a name is the one that counts. Of an
+     * object, only the [MAX_FRAMES] members with the least names are read:
+     * no more are ever written.
      */
-    private fun walk(span: Span, maxMembers: Int, visitor: Visitor) {
+    private fun flatten(span: Span?, window: Window) {
         val pending = ArrayDeque<Pending>()
-        pending.addLast(Value(span))
-        while (true) {
-            val proceed = when (val next = pending.removeLastOrNull() ?: return) {
-                is Name -> visitor.name(next.bytes)
+        if (span != null) {
+            pending.addLast(Value(span))
+        }
+        while (window.room > 0) {
+            when (val next = pending.removeLastOrNull() ?: return) {
+                is Name -> window.frame(next.bytes, 0, next.bytes.size)
                 is Elements -> {
                     val at = next.at
                     when (text[at]) {
@@ -82,16 +75,19 @@ internal class CachePrefix private constructor(private val text: ByteArray) {
                             pending.addLast(Value(Span(at, end)))
                         }
                     }
-                    true
                 }
                 is Value -> when (text[next.span.start]) {
-                    QUOTE -> visitor.string(next.span)
+                    QUOTE -> {
+                        val start = window.open()
+                        decoded(next.span) { window.put(it) }
+                        window.close(start)
+                    }
                     OPEN_BRACE -> {
                         val members = TreeMap<ByteArray, Span>(BYTE_ORDER)
                         JsonObjectText.members(text, next.span.start, next.span.end) { nameStart, nameEnd, valueStart, valueEnd ->
                             val name = JsonObjectText.string(text, nameStart, nameEnd).orEmpty().toByteArray(Charsets.UTF_8)
                             members[name] = Span(valueStart, valueEnd)
-                            if (members.size > maxMembers) {
+                            if (members.size > MAX_FRAMES) {
                                 members.pollLastEntry()
                             }
                         }
@@ -99,89 +95,128 @@ internal class CachePrefix private constructor(private val text: ByteArray) {
                             pending.addLast(Value(value))
                             pending.addLast(Name(name))
                         }
-                        true
                     }
-                    OPEN_BRACKET -> {
-                        pending.addLast(Elements(skipWhitespace(next.span.start + 1), null))
-                        true
-                    }
-                    NULL_START -> true
-                    else -> visitor.token(next.span)
+                    OPEN_BRACKET -> pending.addLast(Elements(skipWhitespace(next.span.start + 1), null))
+                    NULL_START -> Unit
+                    // A number or a boolean, as the text spells it.
+                    else -> window.frame(text, next.span.start, next.span.end - next.span.start)
                 }
-            }
-            if (!proceed) {
-                return
             }
         }
     }
 
     /**
-     * The size of the value at [span], counted up to [limit]: the number of
-     * bytes, in UTF-8, of the strings in it at any depth. Names, numbers,
-     * booleans and null count nothing.
+     * A container whose size is being summed: the sizes of an object's
+     * members by their names, where a later member takes the place of an
+     * earlier one of its name, or the sum of an array's elements.
      */
-    private fun size(span: Span?, limit: Int): Int {
-        if (span == null || limit <= 0) {
+    private class Measured(val members: HashMap<String, Int>?) {
+        var sum = 0
+
+        /** The name of the member whose value comes next, once it is read. */
+        var name: String? = null
+    }
+
+    /**
+     * The size of the value at [span]: the number of bytes, in UTF-8, of
+     * the strings in it at any depth, where the last of the members of an
+     * object that share a name is the one that counts. Names, numbers,
+     * booleans and null count nothing. The text is read once, whatever its
+     * nesting.
+     */
+    private fun size(span: Span?): Int {
+        if (span == null) {
             return 0
         }
+        val open = ArrayList<Measured>()
         var total = 0
-        walk(
-            span,
-            Int.MAX_VALUE,
-            object : Visitor {
-                override fun name(name: ByteArray): Boolean = true
-
-                override fun token(value: Span): Boolean = true
-
-                override fun string(value: Span): Boolean {
-                    decoded(value) { ++total < limit }
-                    return total < limit
+        var at = span.start
+        while (at < span.end) {
+            // The size of a value that ends here, or -1 if none does.
+            var ended = -1
+            when (text[at]) {
+                QUOTE -> {
+                    val end = stringEnd(at)
+                    val container = open.lastOrNull()
+                    if (container?.members != null && container.name == null) {
+                        container.name = JsonObjectText.string(text, at, end).orEmpty()
+                    } else {
+                        ended = 0
+                        decoded(Span(at, end)) {
+                            ended++
+                            true
+                        }
+                    }
+                    at = end
                 }
-            },
-        )
+                OPEN_BRACE -> {
+                    open += Measured(HashMap())
+                    at++
+                }
+                OPEN_BRACKET -> {
+                    open += Measured(null)
+                    at++
+                }
+                CLOSE_BRACE, CLOSE_BRACKET -> {
+                    val closed = open.removeAt(open.lastIndex)
+                    ended = closed.members?.values?.sum() ?: closed.sum
+                    at++
+                }
+                COMMA, COLON, SPACE, TAB, LINE_FEED, CARRIAGE_RETURN -> at++
+                // A number, a boolean or null.
+                else -> {
+                    while (at < span.end && !endsToken(text[at])) {
+                        at++
+                    }
+                    ended = 0
+                }
+            }
+            if (ended >= 0) {
+                val container = open.lastOrNull()
+                val members = container?.members
+                when {
+                    container == null -> total = ended
+                    members == null -> container.sum += ended
+                    else -> {
+                        members[container.name.orEmpty()] = ended
+                        container.name = null
+                    }
+                }
+            }
+        }
         return total
     }
 
     /**
-     * The size, counted up to [limit], of the `content` of each element of
-     * the list of messages at [span] that is an object, or of the value
-     * itself if it is not an array.
+     * The size of the `content` of each element of the list of messages at
+     * [span] that is an object, summed until it reaches [enough], or the
+     * size of the value itself if it is not an array.
      */
-    private fun contentSize(span: Span?, limit: Int): Int {
+    private fun contentSize(span: Span?, enough: Int): Int {
         if (span == null || !isArray(span)) {
-            return size(span, limit)
+            return size(span)
         }
         var total = 0
         elements(span) { element ->
-            total += size(message(element)?.content, limit - total)
-            total < limit
+            total += size(message(element)?.content)
+            total < enough
         }
         return total
     }
 
-    /** Flattens the value at [span] into [window], as far as it has room. */
-    private fun flatten(span: Span?, window: Window) {
-        if (span == null || window.room <= 0) {
-            return
+    /** The index after the string that starts at [start]. */
+    private fun stringEnd(start: Int): Int {
+        var at = start + 1
+        while (text[at] != QUOTE) {
+            // What follows a backslash is not the string's end.
+            at += if (text[at] == BACKSLASH) 2 else 1
         }
-        walk(
-            span,
-            MAX_FRAMES,
-            object : Visitor {
-                override fun name(name: ByteArray): Boolean = window.frame(name, 0, name.size)
-
-                override fun token(value: Span): Boolean = window.frame(text, value.start, value.end - value.start)
-
-                override fun string(value: Span): Boolean {
-                    val length = window.open()
-                    if (length >= 0) {
-                        decoded(value) { window.put(it) }
-                    }
-                    return window.close(length)
-                }
-            },
-        )
+        return at + 1
     }
+
+    private fun endsToken(byte: Byte): Boolean =
+        byte == COMMA || byte == CLOSE_BRACE || byte == CLOSE_BRACKET || byte == SPACE || byte == TAB ||
+            byte == LINE_FEED || byte == CARRIAGE_RETURN
 
     /** The role of a message, if it is a string, and its content, if it has one that is not null. */
     private class Message(val role: String?, val content: Span?)
@@ -334,28 +369,23 @@ internal class CachePrefix private constructor(private val text: ByteArray) {
         var size = 0
             private set
 
-        /** How many bytes the next frame may carry. No frame is written unless it is positive. */
+        /** How many bytes the next frame may carry. A frame is written only while it is positive. */
         val room: Int get() = WINDOW_BYTES - size - LENGTH_BYTES
 
         /** The bytes that were written from [from] on. */
         fun since(from: Int): ByteArray = bytes.copyOfRange(from, size)
 
-        /** Writes a frame of [length] bytes of [source] from [offset], and answers whether another could follow. */
-        fun frame(source: ByteArray, offset: Int, length: Int): Boolean {
+        /** Writes a frame of [length] bytes of [source] from [offset], cut to the [room]. */
+        fun frame(source: ByteArray, offset: Int, length: Int) {
             val start = open()
-            if (start >= 0) {
-                val kept = minOf(length, WINDOW_BYTES - size)
-                System.arraycopy(source, offset, bytes, size, kept)
-                size += kept
-            }
-            return close(start)
+            val kept = minOf(length, WINDOW_BYTES - size)
+            System.arraycopy(source, offset, bytes, size, kept)
+            size += kept
+            close(start)
         }
 
-        /** Starts a frame, whose bytes are then [put], and returns where it starts; -1 if there is no room for one. */
+        /** Starts a frame, whose bytes are then [put], and returns where it starts. */
         fun open(): Int {
-            if (room <= 0) {
-                return -1
-            }
             val start = size
             size += LENGTH_BYTES
             return start
@@ -370,12 +400,9 @@ internal class CachePrefix private constructor(private val text: ByteArray) {
             return size < WINDOW_BYTES
         }
 
-        /** Ends the frame that starts at [start], if one was started, and answers whether another could follow. */
-        fun close(start: Int): Boolean {
-            if (start >= 0) {
-                writeLength(bytes, start, size - start - LENGTH_BYTES)
-            }
-            return room > 0
+        /** Ends the frame that starts at [start]: its length is that of the bytes that it kept. */
+        fun close(start: Int) {
+            writeLength(bytes, start, size - start - LENGTH_BYTES)
         }
     }
 
@@ -421,9 +448,10 @@ internal class CachePrefix private constructor(private val text: ByteArray) {
             if (givenTools == null && system == null && user == null) {
                 return null
             }
-            var promptSize = size(givenTools, MIN_PROMPT_BYTES)
-            promptSize += size(whole, MIN_PROMPT_BYTES - promptSize)
-            promptSize += contentSize(list, MIN_PROMPT_BYTES - promptSize)
+            var promptSize = size(givenTools) + size(whole)
+            if (promptSize < MIN_PROMPT_BYTES) {
+                promptSize += contentSize(list, MIN_PROMPT_BYTES - promptSize)
+            }
             if (promptSize < MIN_PROMPT_BYTES) {
                 return null
             }
@@ -469,10 +497,12 @@ internal class CachePrefix private constructor(private val text: ByteArray) {
         private const val BACKSLASH = '\\'.code.toByte()
         private const val LOWER_U = 'u'.code.toByte()
         private const val OPEN_BRACE = '{'.code.toByte()
+        private const val CLOSE_BRACE = '}'.code.toByte()
         private const val OPEN_BRACKET = '['.code.toByte()
         private const val CLOSE_BRACKET = ']'.code.toByte()
         private const val NULL_START = 'n'.code.toByte()
         private const val COMMA = ','.code.toByte()
+        private const val COLON = ':'.code.toByte()
         private const val SPACE = ' '.code.toByte()
         private const val TAB = '\t'.code.toByte()
         private const val LINE_FEED = '\n'.code.toByte()

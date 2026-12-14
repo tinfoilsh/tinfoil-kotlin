@@ -368,6 +368,11 @@ class CachePrefixTest {
         assertContentEquals(lp("k") + lp(lp("deep")) + lp("") + lp(""), inputOf("""{"prompt_cache_key":"k","tools":$arrays}"""))
         assertNull(prefixOf("""{"model":"m","tools":$arrays}"""), "its size is measured too")
 
+        // What is nested deep in objects is measured too.
+        fun deep(text: String) = "{\"a\":".repeat(depth) + "\"$text\"" + "}".repeat(depth)
+        assertNull(prefixOf("""{"model":"m","tools":${deep("x".repeat(CachePrefix.MIN_PROMPT_BYTES - 1))}}"""))
+        assertNotNull(prefixOf("""{"model":"m","tools":${deep("x".repeat(CachePrefix.MIN_PROMPT_BYTES))}}"""))
+
         // Each level of an object writes its name, so the window ends the descent.
         val objects = "{\"a\":".repeat(depth) + "1" + "}".repeat(depth)
         val levels = (CachePrefix.WINDOW_BYTES - 4) / 5
