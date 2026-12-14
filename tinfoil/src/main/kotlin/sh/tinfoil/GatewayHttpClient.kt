@@ -34,6 +34,8 @@ import java.io.IOException
  * attestation document and the label that it names the replica by. The
  * client verifies that document under its own policy before it seals
  * anything, and keeps the replicas that the gateway names for each caller.
+ * It keeps no `Authorization` header for that: a caller is known by a
+ * digest of its header and its model.
  * A label is never resolved or connected to. With [GatewayOptions.catalog],
  * the client chooses among the replicas that the catalog lists instead,
  * and the gateway is not asked.

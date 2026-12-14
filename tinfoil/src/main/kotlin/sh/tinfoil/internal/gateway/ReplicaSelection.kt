@@ -12,23 +12,36 @@ import sh.tinfoil.TinfoilException
 import sh.tinfoil.internal.RouterDiscovery
 import sh.tinfoil.internal.transport.Urls
 import sh.tinfoil.internal.verification.DocumentFetcher
-import java.util.Objects
+import java.nio.ByteBuffer
+import java.security.MessageDigest
 
 /**
  * Who a gateway selects replicas for: the requests for one model under one
  * `Authorization` header, since a gateway may serve two credentials from
- * different replicas. It holds a credential, so it is not a data class and
- * has no text form of its own.
+ * different replicas. It holds a credential, so it is not a data class, has
+ * no text form of its own, and lasts no longer than its request: what a
+ * client keeps for a caller, it keeps under the caller's [key].
  */
 internal class Caller(
     val model: String,
     /** The request's `Authorization` header, or the empty string for a request without one. */
     val authorization: String,
 ) {
-    override fun equals(other: Any?): Boolean =
-        this === other || (other is Caller && model == other.model && authorization == other.authorization)
+    /**
+     * What stands for the caller once its request is over: the SHA-256 of
+     * the model and the header, in lowercase hex. The model goes behind its
+     * length, so that two callers never have one key.
+     */
+    val key: String = MessageDigest.getInstance(KEY_DIGEST).run {
+        val name = model.toByteArray(Charsets.UTF_8)
+        update(ByteBuffer.allocate(Int.SIZE_BYTES).putInt(name.size).array())
+        update(name)
+        digest(authorization.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+    }
 
-    override fun hashCode(): Int = Objects.hash(model, authorization)
+    private companion object {
+        const val KEY_DIGEST = "SHA-256"
+    }
 }
 
 /** What a gateway answered a request to select a replica. None of it is trusted. */
@@ -129,7 +142,8 @@ internal object ReplicaSelection {
 
 /**
  * The replicas that a gateway named for each caller and that verified, each
- * caller's in the order in which they were learnt.
+ * caller's in the order in which they were learnt. A caller is kept by its
+ * [key][Caller.key] alone, so no credential is kept here.
  *
  * No more than [MAX_CALLERS] callers are kept, and no more than
  * [MAX_REPLICAS] replicas of each: a new caller takes the place of the one
@@ -137,35 +151,35 @@ internal object ReplicaSelection {
  * oldest. It is safe to use from several threads.
  */
 internal class CallerReplicas {
-    // Guarded by this. Each list is replaced, never changed.
-    private val known = LinkedHashMap<Caller, List<ReplicaKey>>()
+    // Guarded by this. By the callers' keys; each list is replaced, never changed.
+    private val known = LinkedHashMap<String, List<ReplicaKey>>()
 
     /** The replicas that are known for [caller], the oldest first. */
     @Synchronized
-    fun of(caller: Caller): List<ReplicaKey> = known[caller].orEmpty()
+    fun of(caller: Caller): List<ReplicaKey> = known[caller.key].orEmpty()
 
     /** Adds [replica] to the replicas that are known for [caller]. */
     @Synchronized
     fun learn(caller: Caller, replica: ReplicaKey) {
-        val replicas = known[caller]
+        val replicas = known[caller.key]
         if (replicas == null) {
             if (known.size >= MAX_CALLERS) {
                 known.remove(known.keys.first())
             }
-            known[caller] = listOf(replica)
+            known[caller.key] = listOf(replica)
         } else if (replica !in replicas) {
-            known[caller] = (replicas + replica).takeLast(MAX_REPLICAS)
+            known[caller.key] = (replicas + replica).takeLast(MAX_REPLICAS)
         }
     }
 
     /** Drops [replica] from the replicas that are known for [caller]. */
     @Synchronized
     fun forget(caller: Caller, replica: ReplicaKey) {
-        val rest = known[caller].orEmpty() - replica
+        val rest = known[caller.key].orEmpty() - replica
         if (rest.isEmpty()) {
-            known.remove(caller)
+            known.remove(caller.key)
         } else {
-            known[caller] = rest
+            known[caller.key] = rest
         }
     }
 

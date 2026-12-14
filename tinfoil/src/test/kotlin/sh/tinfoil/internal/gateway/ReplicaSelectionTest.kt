@@ -18,13 +18,13 @@ import sh.tinfoil.internal.transport.HttpSettings
 import sh.tinfoil.internal.verification.DocumentFetcher
 import sh.tinfoil.testing.TestAuthority
 import sh.tinfoil.testing.httpsServer
+import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
-import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -173,13 +173,35 @@ class ReplicaSelectionTest {
     private fun replica(number: Int) = ReplicaKey("r$number.example", "tinfoilsh/m", "m")
 
     @Test
-    fun aCallerIsAModelUnderOneCredentialAndPrintsNoCredential() {
-        assertEquals(Caller("m", "Bearer key"), Caller("m", "Bearer key"))
-        assertEquals(Caller("m", "Bearer key").hashCode(), Caller("m", "Bearer key").hashCode())
-        assertNotEquals(Caller("m", "Bearer key"), Caller("m", "Bearer other"))
-        assertNotEquals(Caller("m", "Bearer key"), Caller("n", "Bearer key"))
-        assertNotEquals(Caller("m", "Bearer key"), Caller("m", ""))
-        assertFalse(Caller("m", "Bearer a-secret-key").toString().contains("a-secret-key"))
+    fun aCallerIsKeptUnderADigestOfItsModelAndItsCredential() {
+        val caller = Caller("m", "Bearer a-secret-key")
+        // The SHA-256 of the model, behind its length, and the header.
+        val digested = byteArrayOf(0, 0, 0, 1) + "m".toByteArray() + "Bearer a-secret-key".toByteArray()
+        assertEquals(MessageDigest.getInstance("SHA-256").digest(digested).joinToString("") { "%02x".format(it) }, caller.key)
+        assertEquals(caller.key, Caller("m", "Bearer a-secret-key").key)
+        val others = listOf(
+            Caller("m", "Bearer another-key"),
+            Caller("n", "Bearer a-secret-key"),
+            Caller("m", ""),
+            Caller("", "mBearer a-secret-key"),
+            Caller("mBearer", " a-secret-key"),
+        )
+        assertEquals(others.size + 1, (others.map { it.key } + caller.key).toSet().size, "each caller has a key of its own")
+        assertFalse(caller.toString().contains("a-secret-key"))
+    }
+
+    @Test
+    fun noCredentialIsKeptWithACallersReplicas() {
+        val replicas = CallerReplicas()
+        val caller = Caller("m", "Bearer a-secret-key")
+        replicas.learn(caller, replica(0))
+        // Another request of the caller finds them, under the same key.
+        assertEquals(listOf(replica(0)), replicas.of(Caller("m", "Bearer a-secret-key")))
+
+        // What the table holds is the callers' keys, and nothing of a header.
+        val known = CallerReplicas::class.java.getDeclaredField("known").apply { isAccessible = true }.get(replicas) as Map<*, *>
+        assertEquals(setOf<Any?>(caller.key), known.keys)
+        assertFalse(known.toString().contains("a-secret-key"))
     }
 
     @Test
