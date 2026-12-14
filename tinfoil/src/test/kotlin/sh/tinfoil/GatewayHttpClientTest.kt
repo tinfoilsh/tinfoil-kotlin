@@ -12,6 +12,8 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import okhttp3.Headers
+import okhttp3.HttpUrl
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
@@ -28,6 +30,7 @@ import okio.source
 import sh.tinfoil.internal.gateway.CachePrefix
 import sh.tinfoil.internal.gateway.GatewayPolicy
 import sh.tinfoil.internal.gateway.GatewayRouter
+import sh.tinfoil.internal.gateway.ModelList
 import sh.tinfoil.internal.gateway.ReplicaSelection
 import sh.tinfoil.testing.ENCLAVE_URL_HEADER
 import sh.tinfoil.testing.FakeVerifier
@@ -802,6 +805,53 @@ class GatewayHttpClientTest {
         // A closed client sends no such request either.
         client.close()
         assertFailsWith<ConfigurationException> { client.execute(client.models()) }
+    }
+
+    /**
+     * A `GET` that carries [body], which the HTTP client's builder refuses
+     * to make and which other code can still make, with the constructor
+     * that the builder itself uses.
+     */
+    private fun getWithBody(url: HttpUrl, body: RequestBody, headers: Headers = Headers.headersOf()): Request =
+        Request::class.java
+            .getConstructor(HttpUrl::class.java, String::class.java, Headers::class.java, RequestBody::class.java, Map::class.java)
+            .newInstance(url, "GET", headers, body, emptyMap<Class<*>, Any>())
+
+    @Test
+    fun aGetThatCarriesABodyIsNoRequestForTheModelList() = test {
+        gateway.serve("m" to ("tinfoilsh/m" to listOf("a.example")))
+        val client = gateway.client()
+        val url = client.baseUrl.resolve("v1/models")!!
+        val text = "a-body-that-must-not-be-sent-unsealed"
+        assertTrue(ModelList.isRequestedBy(Request.Builder().url(url).build()))
+        for (body in listOf(text.toRequestBody(JSON), "".toRequestBody(JSON), "".toRequestBody())) {
+            assertFalse(ModelList.isRequestedBy(getWithBody(url, body)), "a body of ${body.contentLength()} bytes")
+        }
+
+        // With another spelling of the method, the HTTP client sends a
+        // body: the request is handled as any other, and has to name its
+        // model, and its body is sealed to a replica of that model.
+        val spelled = Request.Builder().url(url).header("Authorization", "Bearer $API_KEY").method("get", text.toRequestBody(JSON)).build()
+        val unnamed = assertFailsWith<ConfigurationException> { client.execute(spelled) }
+        assertTrue(unnamed.detail.startsWith("the request names no model"), unnamed.detail)
+        assertEquals(0, gateway.server.requestCount)
+        client.execute(spelled.newBuilder().header("X-Tinfoil-Model", "m").build()).close()
+        val received = gateway.received.single()
+        assertTrue(received.sealed)
+        assertEquals("a.example", received.request.getHeader("X-Tinfoil-Seal"))
+        assertEquals(text, received.text)
+        assertFalse(received.wire.containsText(text), "the body was sent in the clear")
+
+        // The HTTP client sends no body with a GET, and refuses the request
+        // as it refuses it for any other path: nothing of it is sent.
+        val sent = gateway.server.requestCount
+        for (headers in listOf(Headers.headersOf(), Headers.headersOf("Authorization", "Bearer $API_KEY", "X-Tinfoil-Model", "m"))) {
+            for (path in listOf("v1/models", "v1/files")) {
+                val request = getWithBody(client.baseUrl.resolve(path)!!, text.toRequestBody(JSON), headers)
+                assertFailsWith<IllegalArgumentException>(path) { client.execute(request) }
+            }
+        }
+        assertEquals(sent, gateway.server.requestCount)
     }
 
     private fun GatewayHttpClient.models(): Request =

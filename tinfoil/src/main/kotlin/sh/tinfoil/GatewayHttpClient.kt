@@ -165,9 +165,9 @@ public class GatewayHttpClient private constructor(
      * model is refused before anything is looked up for it, but for the
      * one below.
      *
-     * **The model list.** A `GET` whose path ends with `/models` asks for
-     * the model list, which the gateway answers itself. It names no model
-     * and has no body to seal, so it is sent to the gateway as it is: no
+     * **The model list.** A `GET` without a body whose path ends with
+     * `/models` asks for the model list, which the gateway answers itself.
+     * It names no model and has nothing to seal, so it is sent to the gateway as it is: no
      * header is added to it, nothing is sealed, and no replica is selected
      * or verified. The gateway's response is returned as it is. The list
      * is not attested, and nothing depends on it: a model that it lists is

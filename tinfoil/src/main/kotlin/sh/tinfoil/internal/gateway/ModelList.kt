@@ -13,11 +13,11 @@ import java.net.Proxy
 /**
  * Sends a request for the model list to the gateway as it is.
  *
- * Such a request names no model and has no body to seal, and the gateway
- * answers it itself, as a router answers it on the router route. So no
- * replica is selected or verified for it, nothing of it is sealed, and no
- * header is added to it; its answer is the gateway's own, and is not
- * attested.
+ * Such a request is a `GET` without a body: it names no model and has
+ * nothing to seal, and the gateway answers it itself, as a router answers
+ * it on the router route. So no replica is selected or verified for it,
+ * nothing of it is sealed, and no header is added to it; its answer is the
+ * gateway's own, and is not attested.
  *
  * Its connections are validated as the platform validates any HTTPS
  * connection, and a redirect or an authentication challenge is never acted
@@ -64,10 +64,11 @@ internal class ModelList(
         private const val PATH_END = "/models"
 
         /**
-         * Whether [request] asks for the model list: a `GET` whose path, as
-         * the server reads it, ends with `/models`.
+         * Whether [request] asks for the model list: a `GET` without a body
+         * whose path, as the server reads it, ends with `/models`. One that
+         * carries a body, even an empty one, is a request like any other.
          */
         fun isRequestedBy(request: Request): Boolean =
-            request.method == METHOD && UserCacheSecret.pathOf(request.url).endsWith(PATH_END)
+            request.method == METHOD && request.body == null && UserCacheSecret.pathOf(request.url).endsWith(PATH_END)
     }
 }
