@@ -22,9 +22,9 @@ import okhttp3.Response
 import okhttp3.mockwebserver.MockResponse
 import okio.BufferedSink
 import sh.tinfoil.internal.gateway.CachePrefix
-import sh.tinfoil.internal.gateway.GatewayCatalog
 import sh.tinfoil.internal.gateway.GatewayPolicy
 import sh.tinfoil.internal.gateway.GatewayRouter
+import sh.tinfoil.internal.gateway.ReplicaSelection
 import sh.tinfoil.testing.ENCLAVE_URL_HEADER
 import sh.tinfoil.testing.FakeVerifier
 import sh.tinfoil.testing.TestGateway
@@ -49,7 +49,6 @@ import kotlin.test.assertNotSame
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
-import kotlin.time.Duration.Companion.nanoseconds
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.seconds
 
@@ -192,12 +191,15 @@ class GatewayHttpClientTest {
     }
 
     @Test
-    fun theCatalogTheRelayAndRequestsJoinUnderTheGatewaysUrl() = test {
+    fun theReplicaAttestationTheRelayAndRequestsJoinUnderTheGatewaysUrl() = test {
         // The gateway's origin, and a gateway mounted under a path, given
         // with and without a trailing slash.
         for ((mount, url) in listOf("/" to "", "/tinfoil/" to "tinfoil", "/tinfoil/" to "tinfoil/")) {
             TestGateway(mount).use { at ->
                 at.serve("m" to ("tinfoilsh/m" to listOf("a.example")))
+                // The gateway routes the request to another replica, whose
+                // attestation document is fetched through its relay.
+                at.intercept = { if (it.getHeader("X-Tinfoil-Seal") == "a.example") routedTo("b.example") else null }
                 val client = at.client(baseUrl = "https://${at.host}/$url")
                 val root = "https://${at.host}$mount"
                 assertEquals(root, client.baseUrl.toString())
@@ -205,10 +207,16 @@ class GatewayHttpClientTest {
                 client.execute(client.post(chat())).close()
 
                 assertEquals(
-                    listOf("${root}catalog", "${root}.well-known/tinfoil-attestation", "${root}v1/chat/completions"),
+                    listOf(
+                        "${root}replica-attestation",
+                        "${root}v1/chat/completions",
+                        "${root}.well-known/tinfoil-attestation",
+                        "${root}v1/chat/completions",
+                    ),
                     at.requestUrls.map { it.substringBefore('?') },
                     url,
                 )
+                assertEquals("b.example", at.received.single().request.getHeader("X-Tinfoil-Seal"))
                 assertTrue(at.received.single().sealed)
             }
         }
@@ -220,7 +228,8 @@ class GatewayHttpClientTest {
         val client = gateway.client(modelPins = pins, catalog = { entries("m" to ("tinfoilsh/m" to listOf("a.example")), "n" to ("tinfoilsh/n" to listOf("a.example"))) })
         pins["n"] = ModelPin("tinfoilsh/n")
         pins.remove("m")
-        assertEquals(listOf("m"), client.models())
+        client.ensureVerified("m")
+        assertFailsWith<ConfigurationException> { client.ensureVerified("n") }
     }
 
     @Test
@@ -257,152 +266,51 @@ class GatewayHttpClientTest {
         }
     }
 
-    // The catalog.
+    // Creation, and a catalog of the caller's.
 
     @Test
-    fun creatingAClientFetchesTheCatalogAndVerifiesNothing() = test {
+    fun creatingAClientDoesNoIo() = test {
         gateway.serve("m" to ("tinfoilsh/m" to listOf("a.example")))
-        val client = gateway.client()
-        assertEquals(1, gateway.catalogFetches.get())
-        assertEquals(0, gateway.verifier.verifications.get())
-        assertEquals(emptyList(), gateway.attestationFetches)
-        assertEquals(emptyList(), client.replicas())
-        assertEquals(gateway.baseUrl, client.baseUrl.toString())
-    }
-
-    @Test
-    fun aGatewayWhoseCatalogCannotBeReadFailsTheCreation() = test {
-        gateway.catalog = { MockResponse().setResponseCode(503) }
-        val unavailable = assertFailsWith<NetworkException> { gateway.client() }
-        assertEquals(503, unavailable.status)
-        gateway.catalog = { MockResponse().setBody("[]") }
-        val unreadable = assertFailsWith<NetworkException> { gateway.client() }
-        assertTrue(unreadable.detail.contains("decoding gateway catalog"), unreadable.detail)
-        gateway.catalog = { MockResponse().setResponseCode(204) }
-        assertFailsWith<NetworkException> { gateway.client() }
-    }
-
-    @Test
-    fun theModelsAreThoseOfTheCatalogThatThePolicyServes() = test {
-        gateway.serve(
-            "zeta" to ("tinfoilsh/zeta" to listOf("a.example")),
-            "alpha" to ("tinfoilsh/alpha" to listOf("a.example")),
-            "Beta" to ("tinfoilsh/beta" to listOf("a.example")),
-            "moved" to ("tinfoilsh/elsewhere" to listOf("a.example")),
-            "foreign" to ("acme/foreign" to listOf("a.example")),
-            "tagged" to ("tinfoilsh/tagged@v1" to listOf("a.example")),
-            "empty" to ("tinfoilsh/empty" to emptyList()),
-        )
-        val pins = mapOf(
-            "alpha" to ModelPin("tinfoilsh/alpha@v1.2.3"),
-            "zeta" to ModelPin("tinfoilsh/zeta"),
-            "moved" to ModelPin("tinfoilsh/moved"),
-            "foreign" to ModelPin("tinfoilsh/foreign"),
-            "tagged" to ModelPin("tinfoilsh/tagged"),
-            "empty" to ModelPin("tinfoilsh/empty"),
-            "absent" to ModelPin("tinfoilsh/absent"),
-        )
-        // A model without a pin is not served from a repository; nor is a
-        // pin whose repository the catalog does not name, or that the
-        // catalog has no usable entry for.
-        assertEquals(listOf("alpha", "zeta"), gateway.client(modelPins = pins).models())
-        assertEquals(emptyList(), gateway.client().models())
-        assertEquals(0, gateway.verifier.verifications.get())
-        assertEquals(emptyList(), gateway.attestationFetches)
-    }
-
-    @Test
-    fun theCatalogIsFetchedAgainOnUseAfterTenSecondsAndAFailedFetchKeepsTheLast() = test {
-        gateway.serve("old" to ("tinfoilsh/old" to listOf("a.example")))
-        val client = gateway.client(modelPins = mapOf("old" to ModelPin("tinfoilsh/old"), "new" to ModelPin("tinfoilsh/new")))
-        assertEquals(listOf("old"), client.models())
-        gateway.serve("new" to ("tinfoilsh/new" to listOf("b.example")))
-
-        gateway.timeSource += GatewayCatalog.REFRESH_INTERVAL - 1.nanoseconds
-        assertEquals(listOf("old"), client.models())
-        Thread.sleep(100)
-        assertEquals(1, gateway.catalogFetches.get(), "nothing is fetched before the interval has passed")
-
-        // The gateway is down when the interval passes.
-        gateway.catalog = { MockResponse().setResponseCode(502) }
-        gateway.timeSource += 1.nanoseconds
-        assertEquals(listOf("old"), client.models(), "a use does not wait for the fetch that it starts")
-        awaitUntil { gateway.catalogFetches.get() == 2 }
-        Thread.sleep(100)
-        assertEquals(listOf("old"), client.models(), "a failed fetch keeps the last catalog")
-        assertEquals(2, gateway.catalogFetches.get())
-
-        gateway.serve("new" to ("tinfoilsh/new" to listOf("b.example")))
-        gateway.timeSource += GatewayCatalog.REFRESH_INTERVAL
-        client.models()
-        awaitUntil { runBlocking { client.models() } == listOf("new") }
-        assertEquals(3, gateway.catalogFetches.get())
-
-        // An idle client fetches nothing, however much time passes.
-        gateway.timeSource += GatewayCatalog.REFRESH_INTERVAL * 1000
-        Thread.sleep(200)
-        assertEquals(3, gateway.catalogFetches.get())
-    }
-
-    @Test
-    fun aModelThatARefreshOfTheCatalogAddsIsNotServedWithoutAPin() = test {
-        gateway.serve("m" to ("tinfoilsh/m" to listOf("a.example")))
-        val client = gateway.client()
-        assertEquals(listOf("m"), client.models())
-        gateway.serve("m" to ("tinfoilsh/m" to listOf("a.example")), "added" to ("tinfoilsh/added" to listOf("b.example")))
-        gateway.timeSource += GatewayCatalog.REFRESH_INTERVAL
-        client.models()
-        awaitUntil { gateway.catalogFetches.get() == 2 }
-        assertEquals(listOf("m"), client.models())
-
-        val error = assertFailsWith<ConfigurationException> { client.ensureVerified("added") }
-        assertEquals("model \"added\" $NOT_SERVED", error.detail)
-        assertFailsWith<ConfigurationException> { client.execute(client.post(chat(model = "added"))) }
-        assertEquals(emptyList(), gateway.attestationFetches)
-        assertEquals(0, gateway.verifier.verifications.get())
-        assertEquals(0, gateway.received.size)
-        assertEquals(emptyList(), client.replicas())
-    }
-
-    @Test
-    fun aRequestUsesTheCatalogAsItIsWhenItIsSent() = test {
-        gateway.serve("m" to ("tinfoilsh/m" to listOf("a.example")))
-        val client = gateway.client()
-        client.execute(client.post(chat())).close()
-        assertEquals("a.example", gateway.received.last().request.getHeader("X-Tinfoil-Seal"))
-
-        gateway.serve("m" to ("tinfoilsh/m" to listOf("b.example")))
-        gateway.timeSource += GatewayCatalog.REFRESH_INTERVAL
-        client.models()
-        awaitUntil { gateway.catalogFetches.get() == 2 }
-        awaitUntil {
-            runBlocking { client.execute(client.post(chat())).close() }
-            gateway.received.last().request.getHeader("X-Tinfoil-Seal") == "b.example"
+        val reads = AtomicInteger()
+        // The pins may name models that the gateway does not serve.
+        val selecting = gateway.client(modelPins = TestGateway.PINS + ("absent" to ModelPin("tinfoilsh/absent")))
+        val supplied = gateway.client(catalog = {
+            reads.incrementAndGet()
+            entries("m" to ("tinfoilsh/m" to listOf("a.example")))
+        })
+        for (client in listOf(selecting, supplied)) {
+            assertEquals(emptyList(), client.replicas())
+            assertEquals(gateway.baseUrl, client.baseUrl.toString())
         }
+        assertEquals(0, reads.get(), "the catalog function is not called before a request needs it")
+        assertNoIo()
     }
 
     @Test
-    fun aCatalogThatTheCallerSuppliesIsReadForEveryRequestAndNeverFetched() = test {
+    fun aCatalogThatTheCallerSuppliesIsReadForEveryRequestAndTheGatewayIsNeverAskedToSelect() = test {
+        // The gateway would select another replica than the catalog lists.
+        gateway.serve("m" to ("tinfoilsh/m" to listOf("selected.example")))
         val reads = AtomicInteger()
         var hosts = listOf("a.example")
         val client = gateway.client(modelPins = TestGateway.PINS + ("foreign" to ModelPin("tinfoilsh/x")), catalog = {
             reads.incrementAndGet()
             entries("m" to ("tinfoilsh/m" to hosts), "foreign" to ("acme/x" to hosts))
         })
-        assertEquals(1, reads.get(), "the creation reads it once")
-        assertEquals(listOf("m"), client.models())
         client.execute(client.post(chat())).close()
         client.ensureVerified("m")
-        assertEquals(4, reads.get())
+        assertEquals(2, reads.get())
         assertEquals("a.example", gateway.received.single().request.getHeader("X-Tinfoil-Seal"))
+        // Another credential is served from the same replicas.
+        client.execute(client.post(chat(), authorization = "Bearer another-api-key")).close()
+        assertEquals("a.example", gateway.received.last().request.getHeader("X-Tinfoil-Seal"))
+        assertEquals(1, gateway.verifications)
 
         hosts = listOf("b.example")
         client.execute(client.post(chat())).close()
         assertEquals("b.example", gateway.received.last().request.getHeader("X-Tinfoil-Seal"))
-        gateway.timeSource += GatewayCatalog.REFRESH_INTERVAL * 10
-        client.models()
+        assertEquals(emptyList(), gateway.selections.toList(), "the gateway was asked to select a replica")
         assertEquals(0, gateway.catalogFetches.get())
-        // Its entries are held to the same rule as the gateway's.
+        // Its entries are held to the same rule as what the gateway names.
         val error = assertFailsWith<ConfigurationException> { client.execute(client.post(chat(model = "foreign"))) }
         assertTrue(error.detail.contains("no valid bare tinfoilsh/ repository"), error.detail)
     }
@@ -420,6 +328,261 @@ class GatewayHttpClientTest {
         assertEquals(0, gateway.received.size)
     }
 
+    // A gateway that selects replicas.
+
+    @Test
+    fun aCallerWithoutAReplicaAsksTheGatewayForOneAndVerifiesItFromTheAnswer() = test {
+        // A label says nothing of where the replica runs, and is never
+        // resolved or connected to.
+        val label = "0123456789abcdef0123456789abcdef"
+        gateway.serve("test-model" to ("tinfoilsh/m" to listOf(label)))
+        val client = gateway.client()
+
+        client.execute(client.post(SPEC_BODY)).close()
+
+        // The gateway is asked with what it routes a request by.
+        val asked = gateway.selections.single()
+        assertEquals("/replica-attestation", asked.request.requestUrl!!.encodedPath)
+        assertEquals(setOf("nonce"), asked.request.requestUrl!!.queryParameterNames)
+        assertTrue(Regex("[0-9a-f]{64}").matches(asked.nonce!!), asked.nonce)
+        assertEquals("test-model", asked.model)
+        assertEquals("Bearer $API_KEY", asked.authorization)
+        assertEquals(SPEC_PREFIX, asked.cachePrefix)
+        assertEquals("tinfoil-kt", asked.request.getHeader("Tinfoil-SDK"))
+        assertNotNull(asked.request.getHeader("Tinfoil-SDK-Version"))
+        // The replica is verified from the document that came with its
+        // label, for the nonce that was sent, before anything is sealed.
+        assertEquals(listOf(asked.nonce), gateway.verifier.nonces.toList())
+        assertEquals(listOf(label to Pin(repo = "tinfoilsh/m")), gateway.verified)
+        assertEquals(emptyList(), gateway.attestationFetches)
+        val received = gateway.received.single()
+        assertTrue(received.sealed)
+        assertEquals(label, received.request.getHeader("X-Tinfoil-Seal"))
+        assertEquals("https://$label", received.request.getHeader(ENCLAVE_URL_HEADER))
+        assertEquals(label, client.replicas().single().host)
+
+        // Later requests of the caller, with the same prefix, another or
+        // none, are sealed to its replica, and the gateway is not asked.
+        client.execute(client.post(SPEC_BODY)).close()
+        client.execute(client.post(SPEC_BODY.replace("\"spec\"", "\"another\""))).close()
+        client.execute(client.post(chat(model = "test-model"))).close()
+        assertEquals(1, gateway.selections.size)
+        assertEquals(List(4) { label }, gateway.received.map { it.request.getHeader("X-Tinfoil-Seal") })
+
+        // Another credential asks for replicas of its own, and a replica
+        // that is verified already is not verified again.
+        client.execute(client.post(SPEC_BODY, authorization = "Bearer another-api-key")).close()
+        assertEquals(listOf("Bearer $API_KEY", "Bearer another-api-key"), gateway.selections.map { it.authorization })
+        assertNotEquals(gateway.selections[0].nonce, gateway.selections[1].nonce)
+        assertEquals(1, gateway.verifications)
+
+        // A request without a credential, and a verification that no
+        // request asks for, are one caller, with no credential and no prefix.
+        client.execute(client.post(chat(model = "test-model"), authorization = null)).close()
+        client.ensureVerified("test-model")
+        assertEquals(3, gateway.selections.size)
+        assertNull(gateway.selections[2].authorization)
+        assertNull(gateway.selections[2].cachePrefix)
+        assertEquals(1, gateway.verifications)
+        assertEquals(emptyList(), gateway.attestationFetches)
+    }
+
+    @Test
+    fun aSelectedReplicaThatDoesNotVerifyIsLeftOutOfTheNextAnswer() = test {
+        gateway.serve(
+            "m" to ("tinfoilsh/m" to listOf("bad.example", "worse.example", "good.example")),
+            "test-model" to ("tinfoilsh/m" to listOf("r1.example", "r2.example", "r3.example", "r4.example")),
+        )
+        gateway.endorse = { replica, _ -> if (replica == "good.example") gateway.endorsement(replica) else gateway.refuse() }
+        val client = gateway.client()
+
+        client.execute(client.post(chat())).close()
+
+        assertEquals(
+            listOf(emptyList(), listOf("bad.example"), listOf("bad.example", "worse.example")),
+            gateway.selections.map { it.exclude },
+        )
+        // Each answer is asked for with a nonce of its own, which its document is verified for.
+        assertEquals(ReplicaSelection.MAX_ANSWERS, gateway.selections.map { it.nonce }.toSet().size)
+        assertEquals(gateway.selections.map { it.nonce }, gateway.verifier.nonces.toList())
+        assertEquals(listOf("good.example"), gateway.received.map { it.request.getHeader("X-Tinfoil-Seal") })
+        // Each replica that was tried has its entry, the failed ones with their failure.
+        assertEquals(
+            listOf("bad.example" to false, "good.example" to true, "worse.example" to false),
+            client.replicas().map { it.host to (it.current != null) },
+        )
+        assertEquals(emptyList(), gateway.attestationFetches)
+
+        // After as many answers as one request asks for, it fails with the
+        // last verification's failure, and nothing is sent.
+        gateway.selections.clear()
+        val error = assertFailsWith<AttestationException> { client.execute(client.post(chat(model = "test-model"))) }
+        assertEquals(VerificationLayer.QUOTE, assertIs<VerificationException>(error.cause).layer)
+        assertEquals(
+            listOf(emptyList(), listOf("r1.example"), listOf("r1.example", "r2.example")),
+            gateway.selections.map { it.exclude },
+        )
+        assertEquals(1, gateway.received.size)
+    }
+
+    @Test
+    fun aGatewayThatHasNoOtherReplicaFailsTheRequestAsItAnswers() = test {
+        gateway.serve("m" to ("tinfoilsh/m" to listOf("a.example")))
+        gateway.refuseEveryReplica()
+        val client = gateway.client()
+
+        val error = assertFailsWith<NetworkException> { client.execute(client.post(chat())) }
+
+        assertEquals(503, error.status)
+        assertEquals(listOf(emptyList(), listOf("a.example")), gateway.selections.map { it.exclude })
+        // Why the replica that it named was not used is kept with the failure.
+        assertIs<AttestationException>(error.suppressed.single())
+        assertEquals(0, gateway.received.size)
+    }
+
+    @Test
+    fun anAnswerThatNamesNoReplicaIsANetworkErrorAndAModelThatIsNotServedAConfigurationError() = test {
+        val client = gateway.client()
+        val unusable = mapOf(
+            "no label" to MockResponse().setBody("a.example"),
+            "two labels" to MockResponse().setBody("a.example").addHeader("X-Tinfoil-Seal", "a.example").addHeader("X-Tinfoil-Seal", "b.example"),
+            "an empty label" to MockResponse().setBody("a.example").addHeader("X-Tinfoil-Seal", ""),
+            "a label that is not a host name" to gateway.selected("a.example/b", repo = "tinfoilsh/m"),
+            "a label with user information" to gateway.selected("user@a.example", repo = "tinfoilsh/m"),
+            "an error status" to MockResponse().setResponseCode(503),
+            "an unauthorized status" to MockResponse().setResponseCode(401),
+            "a redirect" to MockResponse().setResponseCode(307).setHeader("Location", "${gateway.baseUrl}elsewhere"),
+        )
+        for ((what, answer) in unusable) {
+            gateway.selection = { answer }
+            assertFailsWith<NetworkException>(what) { client.execute(client.post(chat())) }
+            assertFailsWith<NetworkException>(what) { client.ensureVerified("m") }
+        }
+        // The request carries the credential, so it is sent to the gateway alone.
+        assertFalse(gateway.requestUrls.any { it.endsWith("elsewhere") }, "a redirect was followed")
+
+        gateway.selection = { MockResponse().setResponseCode(404) }
+        val unserved = assertFailsWith<ConfigurationException> { client.execute(client.post(chat())) }
+        assertEquals("model \"m\" is not served by the gateway", unserved.detail)
+        assertFailsWith<ConfigurationException> { client.ensureVerified("m") }
+        assertFailsWith<ConfigurationException> { client.reverify("m") }
+
+        assertEquals(0, gateway.verifications)
+        assertEquals(0, gateway.received.size)
+        assertEquals(emptyList(), client.replicas())
+    }
+
+    @Test
+    fun whatTheGatewayNamesForAModelIsHeldToTheRuleForACatalogsEntry() = test {
+        val hosts = listOf("a.example")
+        gateway.route(
+            "repository" to CatalogEntry("tinfoilsh/repository", hosts),
+            "revision" to CatalogEntry("", hosts, "tinfoil-inference/revision@v1"),
+            "elsewhere" to CatalogEntry("", hosts, "acme/elsewhere"),
+            "nothing" to CatalogEntry("", hosts),
+            "pinned" to CatalogEntry("tinfoilsh/pinned", hosts),
+            "moved" to CatalogEntry("", hosts, "tinfoil-inference/something-else"),
+        )
+        val client = gateway.client(
+            modelPins = mapOf(
+                "pinned" to ModelPin(project = "tinfoil-inference/pinned"),
+                "moved" to ModelPin(project = "tinfoil-inference/moved@v1"),
+            ),
+        )
+        // A model without a pin is served only from a bare project of the trusted namespace.
+        for (model in listOf("repository", "revision", "elsewhere", "nothing")) {
+            val error = assertFailsWith<ConfigurationException>(model) { client.execute(client.post(chat(model = model))) }
+            assertEquals("model \"$model\" $NOT_SERVED", error.detail)
+            assertFailsWith<ConfigurationException>(model) { client.ensureVerified(model) }
+        }
+        // A model that is pinned to a project is not served from a repository,
+        val unnamed = assertFailsWith<ConfigurationException> { client.execute(client.post(chat(model = "pinned"))) }
+        assertEquals(
+            "model \"pinned\" has no valid bare tinfoil-inference/ project with replicas in the gateway catalog",
+            unnamed.detail,
+        )
+        // nor from another project than the one that its pin names.
+        val moved = assertFailsWith<AttestationException> { client.execute(client.post(chat(model = "moved"))) }
+        assertEquals(
+            "model \"moved\": expected project \"tinfoil-inference/moved\", gateway offered \"tinfoil-inference/something-else\"",
+            moved.detail,
+        )
+        assertFailsWith<AttestationException> { client.ensureVerified("moved") }
+        // The documents that came with the answers were not verified, and nothing was sealed.
+        assertEquals(0, gateway.verifications)
+        assertEquals(0, gateway.received.size)
+        assertEquals(emptyList(), client.replicas())
+        assertEquals(emptyList(), gateway.attestationFetches)
+    }
+
+    @Test
+    fun aReplicaWhoseVerificationRanOutAndFailsIsForgottenAndAnotherIsAskedFor() = test {
+        gateway.serve("m" to ("tinfoilsh/m" to listOf("first.example", "second.example")))
+        val client = gateway.client()
+        client.execute(client.post(chat())).close()
+        gateway.endorse = { replica, _ -> if (replica == "first.example") gateway.refuse() else gateway.endorsement(replica) }
+        client.execute(client.post(chat())).close()
+        assertEquals(1, gateway.verifications, "a verification that is still valid is not made again")
+        assertEquals(1, gateway.selections.size)
+
+        gateway.clock.advance(3600)
+        client.execute(client.post(chat())).close()
+
+        // The replica was verified again through the relay, by its label,
+        // and failed; the gateway was then asked for another.
+        assertEquals(setOf("first.example"), gateway.attestationFetches.toSet())
+        assertEquals("second.example", gateway.received.last().request.getHeader("X-Tinfoil-Seal"))
+        assertEquals(listOf("first.example"), gateway.selections.last().exclude)
+        val asked = gateway.selections.size
+        client.execute(client.post(chat())).close()
+        assertEquals("second.example", gateway.received.last().request.getHeader("X-Tinfoil-Seal"))
+        assertEquals(asked, gateway.selections.size, "the replica that was given up is not asked about again")
+    }
+
+    @Test
+    fun reverifyAsksTheGatewayForAnotherReplicaWhenOneLosesItsVerification() = test {
+        gateway.serve("m" to ("tinfoilsh/m" to listOf("first.example", "second.example")))
+        val client = gateway.client()
+        val ensured = client.ensureVerified("m")
+        assertEquals("first.example", jsonHost(ensured))
+        assertSame(ensured, client.ensureVerified("m"))
+        assertEquals(1, gateway.selections.size)
+
+        // The replica is verified again, through the relay, by its label.
+        val again = client.reverify("m")
+        assertNotSame(ensured, again)
+        assertEquals("first.example", jsonHost(again))
+        assertEquals(listOf("first.example"), gateway.attestationFetches)
+        assertEquals(1, gateway.selections.size)
+
+        // A failure that keeps the replica's verification is thrown.
+        gateway.attestation = { MockResponse().setResponseCode(502) }
+        assertFailsWith<NetworkException> { client.reverify("m") }
+        assertSame(again, client.ensureVerified("m"), "requests for the model still go to the replica")
+        gateway.attestation = { MockResponse().setBody(it) }
+
+        // One that withdraws it makes the client ask for another replica.
+        gateway.endorse = { replica, _ -> if (replica == "first.example") gateway.refuse() else gateway.endorsement(replica) }
+        val moved = client.reverify("m")
+        assertEquals("second.example", jsonHost(moved))
+        assertSame(moved, client.ensureVerified("m"))
+        assertNull(client.replicas().single { it.host == "first.example" }.current)
+
+        // With no replica that verifies, the failure is the outcome.
+        gateway.refuseEveryReplica()
+        gateway.select = { "second.example" }
+        assertFailsWith<AttestationException> { client.reverify("m") }
+    }
+
+    @Test
+    fun concurrentRequestsOfACallerWithoutAReplicaVerifyTheSelectedReplicaOnce() = test {
+        gateway.selection = { gateway.selected("a.example", repo = "tinfoilsh/m").setHeadersDelay(300, TimeUnit.MILLISECONDS) }
+        val client = gateway.client()
+        (1..8).map { async(Dispatchers.IO) { client.execute(client.post(chat(prompt = "p$it"))).text() } }.awaitAll()
+        assertEquals(1, gateway.verifications)
+        assertEquals(8, gateway.received.count { it.sealed })
+    }
+
     // Sealing.
 
     @Test
@@ -433,9 +596,9 @@ class GatewayHttpClientTest {
 
         assertEquals(200, response.code)
         assertEquals("the answer-0123456789", response.text())
-        // The replica was verified first, through the gateway, against the
-        // repository that the catalog names for the model.
-        assertEquals(listOf("a.example"), gateway.attestationFetches)
+        // The replica was verified first, from the document that the
+        // gateway answered with, against the model's pin.
+        assertEquals(1, gateway.selections.size)
         assertEquals(listOf("a.example" to Pin(repo = "tinfoilsh/m")), gateway.verified)
         val received = gateway.received.single()
         assertTrue(received.sealed)
@@ -525,7 +688,7 @@ class GatewayHttpClientTest {
             assertEquals("ok", recoverable.response.body!!.string())
             assertTrue(recoverable.toString().contains("redacted"))
         }
-        val unsealed = Request.Builder().url(client.baseUrl.resolve("v1/models")!!).header("X-Tinfoil-Model", "m").build()
+        val unsealed = Request.Builder().url(client.baseUrl.resolve("v1/files")!!).header("X-Tinfoil-Model", "m").build()
         client.executeRecoverable(unsealed).use { assertNull(it.recoveryToken) }
     }
 
@@ -567,14 +730,10 @@ class GatewayHttpClientTest {
 
     @Test
     fun aRequestThatNamesNoModelIsRefused() = test {
-        // Both a catalog of the gateway's and one of the caller's list a
-        // model without a name, with replicas of a repository of their choice.
+        // Both the gateway and a catalog of the caller's have, for a model
+        // without a name, replicas of a repository of their choice.
         val nameless = "tinfoilsh/any" to listOf("evil.example")
-        gateway.catalog = {
-            MockResponse().setBody(
-                """{"":{"repo":"tinfoilsh/any","hosts":["evil.example"]},"m":{"repo":"tinfoilsh/m","hosts":["a.example"]}}""",
-            )
-        }
+        gateway.selection = { gateway.selected("evil.example", repo = "tinfoilsh/any") }
         val reads = AtomicInteger()
         val supplied = gateway.client(
             modelPins = mapOf("m" to ModelPin("tinfoilsh/m")),
@@ -584,7 +743,6 @@ class GatewayHttpClientTest {
             },
         )
         for (client in listOf(gateway.client(), supplied)) {
-            assertEquals(listOf("m"), client.models())
             val before = reads.get()
             val unnamed = listOf(
                 Request.Builder().url(client.baseUrl.resolve("v1/models")!!).build(),
@@ -608,9 +766,7 @@ class GatewayHttpClientTest {
             }
             assertEquals(before, reads.get(), "the catalog was not even read")
         }
-        assertEquals(0, gateway.received.size)
-        assertEquals(emptyList(), gateway.attestationFetches)
-        assertEquals(0, gateway.verifier.verifications.get())
+        assertNoIo()
     }
 
     @Test
@@ -639,18 +795,18 @@ class GatewayHttpClientTest {
     fun aRequestWithoutABodyGoesOutUnderTheModelThatItsHeaderNames() = test {
         gateway.serve("m" to ("tinfoilsh/m" to listOf("a.example")))
         val client = gateway.client()
-        val request = Request.Builder().url(client.baseUrl.resolve("v1/models")!!).header("X-Tinfoil-Model", "m").build()
+        val request = Request.Builder().url(client.baseUrl.resolve("v1/files")!!).header("X-Tinfoil-Model", "m").build()
         client.execute(request).close()
         val received = gateway.received.single()
         // Its replica is verified all the same, and named to the gateway.
-        assertEquals(listOf("a.example"), gateway.attestationFetches)
+        assertEquals(listOf("a.example"), gateway.verified.map { it.first })
         assertEquals("a.example", received.request.getHeader("X-Tinfoil-Seal"))
         assertEquals("m", received.request.getHeader("X-Tinfoil-Model"))
         assertFalse(received.sealed, "a request without a body has nothing to seal")
     }
 
     @Test
-    fun aPinnedModelThatTheCatalogDoesNotListIsAConfigurationError() = test {
+    fun aPinnedModelThatTheGatewayDoesNotServeIsAConfigurationError() = test {
         gateway.serve("m" to ("tinfoilsh/m" to listOf("a.example")), "foreign" to ("acme/x" to listOf("a.example")))
         val pins = mapOf(
             "unknown" to ModelPin("tinfoilsh/unknown"),
@@ -662,10 +818,13 @@ class GatewayHttpClientTest {
         val client = gateway.client(modelPins = pins)
         for (model in pins.keys) {
             val error = assertFailsWith<ConfigurationException>(model) { client.execute(client.post(chat(model = model))) }
-            assertTrue(error.detail.contains("has no valid bare tinfoilsh/ repository with replicas"), error.detail)
+            // The gateway does not route the model, or names no repository of Tinfoil's for it.
+            val why = if (model == "foreign") "has no valid bare tinfoilsh/ repository with replicas" else "is not served by the gateway"
+            assertTrue(error.detail.contains(why), error.detail)
             assertFailsWith<ConfigurationException>(model) { client.ensureVerified(model) }
         }
         assertEquals(0, gateway.received.size)
+        assertEquals(0, gateway.verifications)
         assertEquals(emptyList(), gateway.attestationFetches)
     }
 
@@ -752,7 +911,7 @@ class GatewayHttpClientTest {
 
     @Test
     fun aPinnedModelIsNotSatisfiedByARegistryProjectThatIsNamedLikeItsRepository() = test {
-        gateway.serve("pinned" to ("tinfoilsh/pinned" to listOf("a.example")))
+        gateway.serve("pinned" to ("tinfoilsh/pinned" to listOf("a.example", "b.example", "c.example")))
         // The replica's document carries config registry collateral for a
         // project that is named like the pinned repository, and nothing for
         // the repository: as the verifier library does, it satisfies only a
@@ -801,7 +960,6 @@ class GatewayHttpClientTest {
         val client = gateway.client(
             modelPins = mapOf("pinned" to ModelPin(project = reference, policy = Policy(freshnessMaxAge = 1.hours))),
         )
-        assertEquals(listOf("pinned"), client.models())
 
         assertEquals("ok", client.execute(client.post(chat(model = "pinned"))).text())
 
@@ -814,7 +972,7 @@ class GatewayHttpClientTest {
 
     @Test
     fun aModelThatIsPinnedToAProjectRevisionThatItsReplicasDoNotRunIsNotSentTheBody() = test {
-        gateway.serveProjects("pinned" to ("tinfoil-inference/pinned" to listOf("a.example")))
+        gateway.serveProjects("pinned" to ("tinfoil-inference/pinned" to listOf("a.example", "b.example", "c.example")))
         // The replica's config is revision v2 of the project: as the verifier
         // library does, it satisfies the project, or that revision of it.
         gateway.endorse = { replica, pin ->
@@ -845,7 +1003,6 @@ class GatewayHttpClientTest {
                 )
             },
         )
-        assertEquals(emptyList(), client.models())
         val error = assertFailsWith<ConfigurationException> { client.ensureVerified("pinned") }
         assertEquals(
             "model \"pinned\" has no valid bare tinfoil-inference/ project with replicas in the gateway catalog",
@@ -881,7 +1038,7 @@ class GatewayHttpClientTest {
 
     @Test
     fun aModelThatIsPinnedToAProjectIsNotSatisfiedByARepositoryThatIsNamedLikeIt() = test {
-        gateway.serveProjects("pinned" to ("tinfoil-inference/pinned" to listOf("a.example")))
+        gateway.serveProjects("pinned" to ("tinfoil-inference/pinned" to listOf("a.example", "b.example", "c.example")))
         // The replica's document carries repository collateral for a
         // repository that is named like the pinned project, and nothing for
         // the project: as the verifier library does, it satisfies only a pin
@@ -937,7 +1094,7 @@ class GatewayHttpClientTest {
     // Repository pins, which are deprecated.
 
     @Test
-    fun aCatalogThatNamesAnotherRepositoryForAPinnedModelIsNotFollowed() = test {
+    fun aGatewayThatNamesAnotherRepositoryForAPinnedModelIsNotFollowed() = test {
         gateway.serve("pinned" to ("tinfoilsh/something-else" to listOf("evil.example")))
         val client = gateway.client(modelPins = mapOf("pinned" to ModelPin("tinfoilsh/pinned@v1")))
         val error = assertFailsWith<AttestationException> { client.execute(client.post(chat(model = "pinned"))) }
@@ -946,6 +1103,7 @@ class GatewayHttpClientTest {
             error.detail,
         )
         assertFailsWith<AttestationException> { client.ensureVerified("pinned") }
+        assertEquals(0, gateway.verifications, "the document that came with the answer was verified")
         assertEquals(emptyList(), gateway.attestationFetches)
         assertEquals(0, gateway.received.size)
     }
@@ -962,7 +1120,7 @@ class GatewayHttpClientTest {
         assertEquals("model \"plain\" $NOT_SERVED", error.detail)
         assertFailsWith<ConfigurationException> { client.ensureVerified("plain") }
         assertFailsWith<ConfigurationException> {
-            client.execute(Request.Builder().url(client.baseUrl.resolve("v1/models")!!).header("X-Tinfoil-Model", "plain").build())
+            client.execute(Request.Builder().url(client.baseUrl.resolve("v1/files")!!).header("X-Tinfoil-Model", "plain").build())
         }
         assertNoIo()
         client.execute(client.post(chat(model = "pinned"))).close()
@@ -970,13 +1128,11 @@ class GatewayHttpClientTest {
     }
 
     @Test
-    fun aModelWithoutAPinIsVerifiedAgainstTheProjectThatTheCatalogNamesUnderTheClientsPolicy() = test {
-        gateway.catalog = {
-            MockResponse().setBody(
-                """{"project":{"repo":"tinfoilsh/project","project":"tinfoil-inference/project","hosts":["a.example"]},""" +
-                    """"pinned":{"repo":"tinfoilsh/pinned","project":"tinfoil-inference/pinned","hosts":["a.example"]}}""",
-            )
-        }
+    fun aModelWithoutAPinIsVerifiedAgainstTheProjectThatTheGatewayNamesUnderTheClientsPolicy() = test {
+        gateway.route(
+            "project" to CatalogEntry("tinfoilsh/project", listOf("a.example"), "tinfoil-inference/project"),
+            "pinned" to CatalogEntry("tinfoilsh/pinned", listOf("a.example"), "tinfoil-inference/pinned"),
+        )
         val ownPins = CopyOnWriteArrayList<Pin>()
         val own = FakeVerifier { document, _, pin ->
             ownPins += pin
@@ -984,13 +1140,12 @@ class GatewayHttpClientTest {
         }
         gateway.verifierFor = { policy -> own.takeIf { policy.freshnessMaxAgeNs == 3_600_000_000_000 } }
         val client = gateway.client(modelPins = mapOf("pinned" to ModelPin("tinfoilsh/pinned", Policy(freshnessMaxAge = 1.hours))))
-        assertEquals(listOf("pinned", "project"), client.models())
 
         client.execute(client.post(chat(model = "project"))).close()
         client.execute(client.post(chat(model = "pinned"))).close()
 
         // The model without a pin was appraised by the client's verifier,
-        // against the project alone; a pin wins over the catalog's project.
+        // against the project alone; a pin wins over the gateway's project.
         assertEquals(listOf("a.example" to Pin(project = "tinfoil-inference/project")), gateway.verified)
         assertEquals(listOf(Pin(repo = "tinfoilsh/pinned")), ownPins)
         assertEquals(
@@ -1020,7 +1175,6 @@ class GatewayHttpClientTest {
                 )
             },
         )
-        assertEquals(listOf("project"), client.models())
         for (model in listOf("repository", "elsewhere", "revision", "empty", "missing")) {
             val error = assertFailsWith<ConfigurationException>(model) { client.ensureVerified(model) }
             assertEquals("model \"$model\" $NOT_SERVED", error.detail)
@@ -1030,16 +1184,15 @@ class GatewayHttpClientTest {
     }
 
     @Test
-    fun aClientWithoutPinsServesTheProjectsOfTheGatewaysCatalog() = test {
-        gateway.catalog = {
-            MockResponse().setBody(
-                """{"m":{"project":"tinfoil-inference/m","hosts":["a.example"]},"n":{"repo":"tinfoilsh/n","hosts":["b.example"]}}""",
-            )
-        }
+    fun aClientWithoutPinsServesTheProjectsThatTheGatewayNames() = test {
+        gateway.route(
+            "m" to CatalogEntry("", listOf("a.example"), "tinfoil-inference/m"),
+            "n" to CatalogEntry("tinfoilsh/n", listOf("b.example")),
+        )
         val client = GatewayHttpClient.create(gateway.internals()) { url = gateway.baseUrl }.also(gateway::track)
-        assertEquals(listOf("m"), client.models())
 
         client.execute(client.post(chat())).close()
+        assertFailsWith<ConfigurationException> { client.execute(client.post(chat(model = "n"))) }
 
         assertEquals("a.example", gateway.received.single().request.getHeader("X-Tinfoil-Seal"))
         assertEquals(listOf("a.example" to Pin(project = "tinfoil-inference/m")), gateway.verified)
@@ -1057,14 +1210,16 @@ class GatewayHttpClientTest {
         assertEquals(listOf("a.example" to Pin(repo = "tinfoilsh/a")), gateway.verified)
     }
 
-    // Choosing a replica.
+    // Choosing a replica among those of a caller's catalog.
 
     private val replicas = listOf("a.example", "b.example", "c.example", "d.example:8443", "e.example")
 
+    /** A catalog whose one model, `test-model`, has [replicas]. */
+    private val replicated: () -> Catalog = { entries("test-model" to ("tinfoilsh/m" to replicas)) }
+
     @Test
     fun aConversationStaysOnTheReplicaThatItsPrefixRanksFirst() = test {
-        gateway.serve("test-model" to ("tinfoilsh/m" to replicas))
-        val client = gateway.client()
+        val client = gateway.client(catalog = replicated)
         val order = GatewayRouter.rank(replicas, SPEC_PREFIX, null)
         assertEquals("d.example:8443", order.first())
         repeat(5) { turn ->
@@ -1099,15 +1254,17 @@ class GatewayHttpClientTest {
 
     @Test
     fun aReplicaThatDoesNotVerifyIsPassedOverAndNothingIsSealedToIt() = test {
-        gateway.serve("test-model" to ("tinfoilsh/m" to replicas))
         val order = GatewayRouter.rank(replicas, SPEC_PREFIX, null)
         gateway.endorse = { replica, _ -> if (replica == order[2]) gateway.endorsement(replica) else gateway.refuse() }
         val results = CopyOnWriteArrayList<VerificationAttempt>()
         val hosts = CopyOnWriteArrayList<String>()
-        val client = gateway.client(onVerificationAttempt = { host, result ->
-            hosts += host
-            results += result
-        })
+        val client = gateway.client(
+            catalog = replicated,
+            onVerificationAttempt = { host, result ->
+                hosts += host
+                results += result
+            },
+        )
 
         client.execute(client.post(SPEC_BODY)).close()
 
@@ -1138,10 +1295,12 @@ class GatewayHttpClientTest {
 
     @Test
     fun aReplicaThatTheCallersCheckRejectsIsPassedOver() = test {
-        gateway.serve("test-model" to ("tinfoilsh/m" to replicas))
         val order = GatewayRouter.rank(replicas, SPEC_PREFIX, null)
         val rejected = gateway.key(order[0]).publicKey
-        val client = gateway.client(verificationCheck = { if (it.hpkePublicKey == rejected) throw IllegalStateException("not this one") })
+        val client = gateway.client(
+            catalog = replicated,
+            verificationCheck = { if (it.hpkePublicKey == rejected) throw IllegalStateException("not this one") },
+        )
         client.execute(client.post(SPEC_BODY)).close()
         assertEquals(listOf(order[1]), gateway.received.map { it.request.getHeader("X-Tinfoil-Seal") })
         // A rejection is a decision, so it is not tried again.
@@ -1159,9 +1318,8 @@ class GatewayHttpClientTest {
 
     @Test
     fun whenNoReplicaVerifiesTheRequestFailsWithTheLastFailure() = test {
-        gateway.serve("m" to ("tinfoilsh/m" to listOf("a.example", "b.example")))
         gateway.endorse = { _, _ -> gateway.refuse() }
-        val client = gateway.client()
+        val client = gateway.client(catalog = { entries("m" to ("tinfoilsh/m" to listOf("a.example", "b.example"))) })
         assertFailsWith<AttestationException> { client.execute(client.post(chat())) }
         assertFailsWith<AttestationException> { client.ensureVerified("m") }
         assertEquals(0, gateway.received.size)
@@ -1195,10 +1353,9 @@ class GatewayHttpClientTest {
 
     @Test
     fun ensureVerifiedTriesReplicasInAFixedOrderAndReusesAVerification() = test {
-        gateway.serve("test-model" to ("tinfoilsh/m" to replicas))
         val order = GatewayRouter.rank(replicas, "test-model", null)
         gateway.endorse = { replica, _ -> if (replica == order[0]) gateway.refuse() else gateway.endorsement(replica) }
-        val client = gateway.client()
+        val client = gateway.client(catalog = replicated)
 
         val verification = client.ensureVerified("test-model")
 
@@ -1219,9 +1376,8 @@ class GatewayHttpClientTest {
 
     @Test
     fun reverifyVerifiesTheReplicaInUseAgainAndNoOther() = test {
-        gateway.serve("test-model" to ("tinfoilsh/m" to replicas))
         val order = GatewayRouter.rank(replicas, "test-model", null)
-        val client = gateway.client()
+        val client = gateway.client(catalog = replicated)
         val ensured = client.ensureVerified("test-model")
         gateway.clock.advance(60)
 
@@ -1242,9 +1398,8 @@ class GatewayHttpClientTest {
 
     @Test
     fun reverifyThrowsAFailureThatKeepsTheReplicasVerification() = test {
-        gateway.serve("test-model" to ("tinfoilsh/m" to replicas))
         val order = GatewayRouter.rank(replicas, "test-model", null)
-        val client = gateway.client()
+        val client = gateway.client(catalog = replicated)
         val ensured = client.ensureVerified("test-model")
         gateway.attestationFetches.clear()
         gateway.attestation = { if (it == order[0]) MockResponse().setResponseCode(502) else MockResponse().setBody(it) }
@@ -1260,9 +1415,8 @@ class GatewayHttpClientTest {
 
     @Test
     fun reverifyMovesOnFromAReplicaWhoseVerificationAnAttestationFailureWithdrew() = test {
-        gateway.serve("test-model" to ("tinfoilsh/m" to replicas))
         val order = GatewayRouter.rank(replicas, "test-model", null)
-        val client = gateway.client()
+        val client = gateway.client(catalog = replicated)
         client.ensureVerified("test-model")
         gateway.endorse = { replica, _ -> if (replica == order[0]) gateway.refuse() else gateway.endorsement(replica) }
 
@@ -1283,8 +1437,7 @@ class GatewayHttpClientTest {
 
     @Test
     fun reverifyThrowsTheLastFailureWhenNoReplicaPasses() = test {
-        gateway.serve("test-model" to ("tinfoilsh/m" to replicas))
-        val client = gateway.client()
+        val client = gateway.client(catalog = replicated)
         client.ensureVerified("test-model")
         gateway.endorse = { _, _ -> gateway.refuse() }
 
@@ -1301,6 +1454,7 @@ class GatewayHttpClientTest {
 
         assertFailsWith<ConfigurationException> { client.reverify("unpinned") }
 
+        assertEquals(0, gateway.verifications)
         assertEquals(emptyList(), gateway.attestationFetches)
         assertEquals(emptyList(), client.replicas())
     }
@@ -1325,18 +1479,21 @@ class GatewayHttpClientTest {
         client.execute(client.post(chat())).close()
         gateway.clock.advance(3599)
         client.execute(client.post(chat())).close()
-        assertEquals(1, gateway.attestationFetches.size)
+        assertEquals(1, gateway.verifications)
         gateway.clock.advance(1)
         client.execute(client.post(chat())).close()
-        assertEquals(2, gateway.attestationFetches.size)
+        assertEquals(2, gateway.verifications)
+        // The replica's document is fetched through the relay, by its
+        // label, and the gateway is not asked to select again.
+        assertEquals(listOf("a.example"), gateway.attestationFetches)
+        assertEquals(1, gateway.selections.size)
         assertEquals(3, gateway.received.count { it.sealed })
     }
 
     @Test
     fun concurrentRequestsShareOneVerificationOfAReplica() = test {
-        gateway.serve("m" to ("tinfoilsh/m" to listOf("a.example")))
         gateway.attestation = { MockResponse().setBody(it).setHeadersDelay(300, TimeUnit.MILLISECONDS) }
-        val client = gateway.client()
+        val client = gateway.client(catalog = { entries("m" to ("tinfoilsh/m" to listOf("a.example"))) })
         (1..8).map { async(Dispatchers.IO) { client.execute(client.post(chat(prompt = "p$it"))).text() } }.awaitAll()
         assertEquals(listOf("a.example"), gateway.attestationFetches)
         assertEquals(8, gateway.received.count { it.sealed })
@@ -1399,13 +1556,46 @@ class GatewayHttpClientTest {
         MockResponse().setResponseCode(412).apply { replica?.let { setHeader("X-Tinfoil-Seal", it) } }
 
     @Test
+    fun aReplicaThatTheGatewayRoutesACallerToJoinsItsReplicas() = test {
+        gateway.serve("test-model" to ("tinfoilsh/m" to listOf("first.example")))
+        gateway.intercept = { if (it.getHeader("X-Tinfoil-Seal") == "first.example") routedTo("second.example") else null }
+        val client = gateway.client(modelPins = mapOf("test-model" to ModelPin("tinfoilsh/m@v1")))
+
+        assertEquals("ok", client.execute(client.post(SPEC_BODY)).text())
+
+        // The replica that the gateway named was verified once, from a
+        // document that was fetched through the relay by its label, against
+        // the model's pin, before the body was sealed to its key.
+        assertEquals(listOf("second.example"), gateway.attestationFetches)
+        assertEquals(setOf(Pin(repo = "tinfoilsh/m@v1")), gateway.verified.map { it.second }.toSet())
+        val received = gateway.received.single()
+        assertEquals("second.example", received.request.getHeader("X-Tinfoil-Seal"))
+        assertTrue(received.sealed)
+        assertEquals(SPEC_PREFIX, received.request.getHeader("X-Tinfoil-Cache-Prefix"))
+
+        // Requests with that prefix are sealed to it directly from now on,
+        gateway.intercept = { null }
+        client.execute(client.post(SPEC_BODY)).close()
+        assertEquals("second.example", gateway.received.last().request.getHeader("X-Tinfoil-Seal"))
+        // and one with another prefix goes to the first, for that prefix,
+        // of the replicas that the gateway has named for the caller.
+        val known = listOf("first.example", "second.example")
+        for (key in listOf("p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8")) {
+            client.execute(client.post(SPEC_BODY.replace("\"spec\"", "\"$key\""))).close()
+            val sent = gateway.received.last().request
+            assertEquals(GatewayRouter.rank(known, sent.getHeader("X-Tinfoil-Cache-Prefix")!!, null).first(), sent.getHeader("X-Tinfoil-Seal"), key)
+        }
+        assertEquals(1, gateway.selections.size, "replicas that the gateway named need no new selection")
+        assertEquals(2, gateway.verifications)
+    }
+
+    @Test
     fun aRequestThatTheGatewayRoutedElsewhereIsSealedAgainToThatReplicaOnceItVerifies() = test {
-        gateway.serve("test-model" to ("tinfoilsh/m" to replicas))
         val order = GatewayRouter.rank(replicas, SPEC_PREFIX, null)
         val other = order[3]
         gateway.intercept = { if (it.getHeader("X-Tinfoil-Seal") == order[0]) routedTo(other) else null }
         val pinned = mapOf("test-model" to ModelPin("tinfoilsh/m@v1"))
-        val client = gateway.client(modelPins = pinned)
+        val client = gateway.client(modelPins = pinned, catalog = replicated)
         val prompt = PROMPT
         val body = """{"model":"test-model","prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"},{"role":"user","content":"$prompt"}]}"""
 
@@ -1463,7 +1653,7 @@ class GatewayHttpClientTest {
 
         assertEquals("gateway kept routing away from the enclave the request was sealed to (last: r4.example)", error.detail)
         assertEquals(listOf("r0.example", "r1.example", "r2.example", "r3.example"), sealedTo)
-        assertEquals(sealedTo, gateway.attestationFetches, "each was verified before the request was sealed to it")
+        assertEquals(sealedTo, gateway.verified.map { it.first }, "each was verified before the request was sealed to it")
         assertEquals(0, gateway.received.size)
     }
 
@@ -1498,7 +1688,8 @@ class GatewayHttpClientTest {
                 assertEquals(answer.status.split(' ')[1].toInt(), response.code)
             }
         }
-        assertEquals(listOf("a.example"), gateway.attestationFetches)
+        assertEquals(1, gateway.verifications)
+        assertEquals(emptyList(), gateway.attestationFetches)
     }
 
     @Test
@@ -1519,7 +1710,7 @@ class GatewayHttpClientTest {
         // With the header, the upload is streamed, and the gateway's answer is the caller's.
         val streamed = Request.Builder().url(url).header("X-Tinfoil-Model", "whisper").post(once).build()
         client.execute(streamed).use { assertEquals(412, it.code) }
-        assertEquals(listOf("a.example"), gateway.attestationFetches)
+        assertEquals(listOf("a.example"), gateway.verified.map { it.first })
         // Without it, the upload is read to find its model, and can be sent again.
         gateway.intercept = { if (it.getHeader("X-Tinfoil-Seal") == "a.example") routedTo("b.example") else null }
         client.execute(Request.Builder().url(url).post(once).build()).use { assertEquals(200, it.code) }
@@ -1539,7 +1730,8 @@ class GatewayHttpClientTest {
 
         assertEquals("ok", client.execute(client.post(chat(prompt = "again"))).text())
 
-        assertEquals(listOf("a.example", "a.example"), gateway.attestationFetches)
+        assertEquals(listOf("a.example", "a.example"), gateway.verified.map { it.first })
+        assertEquals(listOf("a.example"), gateway.attestationFetches, "the replica is verified again through the relay")
         assertEquals(3, gateway.received.size)
         assertNull(gateway.received[1].plaintext, "the first attempt was sealed to the key that is gone")
         assertTrue(gateway.received[2].text!!.contains("again"))
@@ -1557,7 +1749,7 @@ class GatewayHttpClientTest {
         client.close()
         client.close()
 
-        for (call in listOf<suspend () -> Any>({ client.models() }, { client.ensureVerified("m") }, { client.execute(client.post(chat())) }, { client.executeRecoverable(client.post(chat())) })) {
+        for (call in listOf<suspend () -> Any>({ client.ensureVerified("m") }, { client.reverify("m") }, { client.execute(client.post(chat())) }, { client.executeRecoverable(client.post(chat())) })) {
             val error = assertFailsWith<ConfigurationException> { call() }
             assertEquals("the client is closed", error.detail)
         }
@@ -1565,7 +1757,6 @@ class GatewayHttpClientTest {
         assertEquals(before, client.replicas())
         // Nothing of it runs afterwards, however much time passes.
         val requests = gateway.server.requestCount
-        gateway.timeSource += GatewayCatalog.REFRESH_INTERVAL * 10
         gateway.clock.advance(7200)
         Thread.sleep(200)
         assertEquals(requests, gateway.server.requestCount)
@@ -1573,13 +1764,12 @@ class GatewayHttpClientTest {
 
     @Test
     fun closingEndsAVerificationInProgressAndItsRequest() = test {
-        gateway.serve("m" to ("tinfoilsh/m" to listOf("a.example", "b.example")))
         val gate = gateway.hold()
         gateway.attestation = {
             gate.await()
             MockResponse().setBody(it)
         }
-        val client = gateway.client()
+        val client = gateway.client(catalog = { entries("m" to ("tinfoilsh/m" to listOf("a.example", "b.example"))) })
         val pending = async(Dispatchers.IO) { runCatching { client.execute(client.post(chat())) } }
         val verifying = async(Dispatchers.IO) { runCatching { client.ensureVerified("m") } }
         awaitUntil { gateway.attestationFetches.isNotEmpty() }
@@ -1593,24 +1783,28 @@ class GatewayHttpClientTest {
     }
 
     @Test
-    fun closingDuringTheFirstFetchOfTheCatalogEndsTheWait() = test {
+    fun closingWhileTheGatewayIsAskedForAReplicaEndsTheWait() = test {
         val gate = gateway.hold()
-        gateway.catalog = {
+        gateway.selection = {
             gate.await()
-            MockResponse().setBody("{}")
+            gateway.selected("a.example", repo = "tinfoilsh/m")
         }
-        val client = gateway.unverified()
-        val waiting = async(Dispatchers.IO) { runCatching { client.models() } }
-        awaitUntil { gateway.catalogFetches.get() == 1 }
+        val client = gateway.client()
+        val pending = async(Dispatchers.IO) { runCatching { client.execute(client.post(chat())) } }
+        val verifying = async(Dispatchers.IO) { runCatching { client.ensureVerified("m") } }
+        awaitUntil { gateway.selections.size == 2 }
         client.close()
-        assertIs<ConfigurationException>(waiting.await().exceptionOrNull())
+        for (result in listOf(pending.await(), verifying.await())) {
+            val error = assertIs<ConfigurationException>(result.exceptionOrNull())
+            assertEquals("the client is closed", error.detail)
+        }
+        assertEquals(0, gateway.received.size)
     }
 
     @Test
     fun aCallerThatCancelsWhileAReplicaIsVerifiedSendsNothing() = test {
-        gateway.serve("m" to ("tinfoilsh/m" to listOf("a.example")))
         gateway.attestation = { MockResponse().setBody(it).setHeadersDelay(500, TimeUnit.MILLISECONDS) }
-        val client = gateway.client()
+        val client = gateway.client(catalog = { entries("m" to ("tinfoilsh/m" to listOf("a.example"))) })
         val job = launch(Dispatchers.IO) { client.execute(client.post(chat())) }
         awaitUntil { gateway.attestationFetches.size == 1 }
         job.cancelAndJoin()
@@ -1621,12 +1815,11 @@ class GatewayHttpClientTest {
     }
 
     @Test
-    fun aCallsTimeoutSpansTheVerificationThatItWaitsFor() = test {
-        gateway.serve("m" to ("tinfoilsh/m" to listOf("a.example")))
+    fun aCallsTimeoutSpansTheChoiceOfAReplicaThatItWaitsFor() = test {
         val gate = gateway.hold()
-        gateway.attestation = {
+        gateway.selection = {
             gate.await()
-            MockResponse().setBody(it)
+            gateway.selected("a.example", repo = "tinfoilsh/m")
         }
         val client = gateway.client()
         val call = client.newCall(client.post(chat()))

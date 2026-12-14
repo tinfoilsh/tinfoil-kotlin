@@ -15,13 +15,11 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.future.await
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import okhttp3.mockwebserver.MockResponse
 import sh.tinfoil.AttestationException
 import sh.tinfoil.ConfigurationException
 import sh.tinfoil.ExperimentalTinfoilApi
 import sh.tinfoil.GatewayHttpClient
 import sh.tinfoil.ModelPin
-import sh.tinfoil.NetworkException
 import sh.tinfoil.testing.TestGateway
 import sh.tinfoil.testing.containsText
 import sh.tinfoil.tinfoilException
@@ -31,6 +29,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
@@ -94,8 +93,7 @@ class GatewayOpenAIClientTest {
 
                 assertEquals(
                     listOf(
-                        "https://${mounted.host}/tinfoil/catalog",
-                        "https://${mounted.host}/tinfoil/.well-known/tinfoil-attestation",
+                        "https://${mounted.host}/tinfoil/replica-attestation",
                         "https://${mounted.host}/tinfoil/v1/chat/completions",
                     ),
                     mounted.requestUrls.map { it.substringBefore('?') },
@@ -196,7 +194,10 @@ class GatewayOpenAIClientTest {
 
     @Test
     fun failuresOfTheGatewayClientReachTheCallerWithTheirCategoryAndAreNotSentAgain() = test {
-        gateway.serve("a-model" to ("tinfoilsh/a-model" to listOf("a.example")), "pinned" to ("tinfoilsh/other" to listOf("a.example")))
+        gateway.serve(
+            "a-model" to ("tinfoilsh/a-model" to listOf("a.example", "b.example", "c.example", "d.example")),
+            "pinned" to ("tinfoilsh/other" to listOf("a.example")),
+        )
         val client = client(
             modelPins = mapOf("a-model" to ModelPin("tinfoilsh/a-model"), "pinned" to ModelPin("tinfoilsh/pinned")),
         )
@@ -209,22 +210,22 @@ class GatewayOpenAIClientTest {
         val unnamed = assertFailsWith<OpenAIException> { client.openAI.models().list() }
         assertIs<ConfigurationException>(unnamed.tinfoilException)
         assertEquals(0, gateway.received.size)
-        assertEquals(emptyList(), gateway.attestationFetches)
+        assertEquals(0, gateway.verifications)
 
         gateway.refuseEveryReplica()
         val untrusted = assertFailsWith<OpenAIException> { client.openAI.chat().completions().create(params()) }
         assertIs<AttestationException>(untrusted.tinfoilException)
-        assertEquals(2, gateway.attestationFetches.size, "the OpenAI SDK did not send the request again")
+        // One request asks the gateway for three replicas, and no more.
+        assertEquals(3, gateway.selections.count { it.model == "a-model" }, "the OpenAI SDK sent the request again")
     }
 
     @Test
-    fun optionsAreCheckedBeforeAnyIoAndACatalogThatCannotBeFetchedFailsTheCreation() = test {
+    fun optionsAreCheckedAndAClientIsCreatedWithoutAnyIo() = test {
         assertFailsWith<ConfigurationException> { client(modelPins = mapOf("a-model" to ModelPin("acme/a-model"))) }
         assertFailsWith<ConfigurationException> { client(baseUrl = "http://${gateway.host}/v1/") }
         assertFailsWith<ConfigurationException> { client(baseUrl = "") }
+        client()
         assertEquals(0, gateway.server.requestCount)
-        gateway.catalog = { MockResponse().setResponseCode(500) }
-        assertFailsWith<NetworkException> { client() }
     }
 
     @Test
@@ -247,7 +248,7 @@ class GatewayOpenAIClientTest {
         client.close()
         val error = assertFailsWith<OpenAIException> { client.openAI.chat().completions().create(params()) }
         assertIs<ConfigurationException>(error.tinfoilException)
-        assertEquals(listOf("a-model"), client.gatewayHttp.models())
+        assertNotNull(client.gatewayHttp.ensureVerified("a-model").verifiedFacts)
     }
 
     private companion object {

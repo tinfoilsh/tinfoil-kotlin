@@ -17,7 +17,7 @@ who vouches for the config that it runs. It is one of the variants of
 
 The router's trust is fixed to its repository, and the gateway's to the
 pinned project, or deprecated pinned repository, of each model, or the
-`tinfoil-inference` project that the catalog names for a model without a
+`tinfoil-inference` project that the gateway names for a model without a
 pin. Every client also takes a `policy`, which is plain data: register
 pins, the freshness bound, and who vouches for the runtime and platform
 artifacts, Tinfoil's endorsements or your own:

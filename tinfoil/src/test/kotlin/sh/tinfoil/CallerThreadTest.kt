@@ -113,8 +113,8 @@ class CallerThreadTest {
         gateway.serveProjects("m" to ("tinfoil-inference/m" to listOf("a.example")))
         fromCaller {
             val client = gateway.client(modelPins = mapOf("m" to ModelPin(project = "tinfoil-inference/m")), note = ::note)
-            client.models()
             client.ensureVerified("m")
+            client.reverify("m")
             val chat = Request.Builder().url(client.baseUrl.resolve("chat/completions")!!)
                 .post(NotingBody("""{"model":"m","messages":[]}""")).build()
             client.execute(chat)

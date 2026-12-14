@@ -6,6 +6,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.mockwebserver.MockResponse
@@ -67,6 +68,30 @@ class DocumentFetcherTest {
         val second = server.takeRequest()
         assertNull(second.getHeader("Cookie"), "no cookies are kept")
         assertEquals(0, second.sequenceNumber, "each fetch has a connection of its own")
+    }
+
+    @Test
+    fun aFetchWithTheCallersHeadersSendsThemToItsUrlAloneAndFollowsNoRedirect() = runBlocking<Unit> {
+        val headers = Headers.headersOf("Authorization", "Bearer key", "X-Tinfoil-Model", "m", "Tinfoil-SDK", "another")
+        server.enqueue(MockResponse().setBody("document").setHeader("X-Tinfoil-Seal", "label"))
+
+        val fetched = fetcher.fetchWithHeaders(server.https(), requestHeaders = headers)
+
+        assertEquals("document", fetched.body.decodeToString())
+        assertEquals("label", fetched.headers["X-Tinfoil-Seal"])
+        val sent = server.takeRequest()
+        assertEquals("Bearer key", sent.getHeader("Authorization"))
+        assertEquals("m", sent.getHeader("X-Tinfoil-Model"))
+        assertEquals(listOf(SdkIdentity.NAME), sent.headers.values("Tinfoil-SDK"), "the SDK's identification is its own")
+
+        // A redirect would carry the headers elsewhere, so none is followed.
+        for (target in listOf("/elsewhere", server.https("/elsewhere").toString())) {
+            val before = server.requestCount
+            server.enqueue(redirect(target, 307))
+            val error = assertFailsWith<NetworkException>(target) { fetcher.fetchWithHeaders(server.https(), requestHeaders = headers) }
+            assertTrue(error.detail.contains("refusing a redirect"), error.detail)
+            assertEquals(1, server.requestCount - before, target)
+        }
     }
 
     @Test

@@ -229,7 +229,7 @@ internal object GatewayRequest {
     }
 
     /** [model] as a header's value, which carries only printable ASCII, and that only as it is written. */
-    private fun headerValue(model: String): String {
+    fun headerValue(model: String): String {
         if (model.any { it !in ' '..'~' } || model.first() == ' ' || model.last() == ' ') {
             throw ConfigurationException("the request names a model whose name cannot be sent in a header")
         }

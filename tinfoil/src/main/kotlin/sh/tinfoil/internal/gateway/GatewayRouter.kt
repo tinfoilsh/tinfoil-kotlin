@@ -7,7 +7,6 @@ import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.Call
@@ -61,8 +60,8 @@ import kotlin.coroutines.coroutineContext
 
 /**
  * Which models a gateway client serves, which are the models that it has
- * pins for and those that the catalog names a trusted project for, and what
- * the replicas of each are verified against.
+ * pins for and those that the gateway, or a caller's catalog, names a
+ * trusted project for, and what the replicas of each are verified against.
  *
  * The constructor checks the pins, and throws a [ConfigurationException]
  * for any that no verification could succeed with. It performs no I/O.
@@ -114,7 +113,8 @@ internal class GatewayPolicy(
 
     /**
      * The replicas of [model] in [catalog], and what they are to be verified
-     * against.
+     * against. What a gateway answers when it selects a replica is read as
+     * a catalog with that one entry.
      *
      * A pinned model is verified against its pin, and the catalog must name
      * the pin's project, or its repository for a repository pin, for it. A
@@ -171,12 +171,15 @@ internal class GatewayPolicy(
     /** The trust policy that [replica] is verified under: that of its pin, or the client's without one. */
     fun verifierFor(replica: ReplicaKey): AttestationVerifier = pins[replica.pinnedModel]?.verifier ?: verifier
 
+    /** A fresh nonce, for an attestation document that the gateway is asked for. It calls into the verifier library. */
+    fun newNonce(): ByteArray = verifier.newNonce()
+
     internal companion object {
         /**
          * Throws for a request that names no model. Nothing is looked up
-         * for one: a catalog, which is not trusted, must not get to say
-         * which replicas serve the requests whose model the client could
-         * not read.
+         * for one: a gateway or a catalog, which is not trusted, must not
+         * get to say which replicas serve the requests whose model the
+         * client could not read.
          */
         @Throws(ConfigurationException::class)
         fun requireNamed(model: String) {
@@ -243,10 +246,11 @@ internal class GatewayPolicy(
 }
 
 /**
- * A replica as it is verified: where it is, what it is verified against,
- * and the model whose policy applies. One host can be verified as
- * several, so that two pins that share a host and a reference are verified
- * independently, each under its own pin's policy.
+ * A replica as it is verified: its host in a caller's catalog, or the label
+ * that the gateway names it by, what it is verified against, and the model
+ * whose policy applies. One host can be verified as several, so that two
+ * pins that share a host and a reference are verified independently, each
+ * under its own pin's policy.
  */
 internal data class ReplicaKey(val host: String, val reference: String, val pinnedModel: String)
 
@@ -254,12 +258,19 @@ internal data class ReplicaKey(val host: String, val reference: String, val pinn
  * Sends each request through the gateway, sealed to a verified replica of
  * the model that the request names.
  *
- * Neither the gateway nor its catalog is trusted. They say where a model's
- * replicas are; each replica is then verified against the model's
- * repository, through the gateway as a relay, before anything is sealed to
- * it, and a body is sealed only to the key of the verification that its
- * replica passed. The gateway forwards the sealed body, and can read the
- * request's method, URL and headers and nothing of its body.
+ * The gateway is not trusted, and neither is a catalog. They say which
+ * replicas serve a model, by a host or a label that is never resolved or
+ * connected to; each replica is then verified against the model's project
+ * or repository, from a document that comes through the gateway, before
+ * anything is sealed to it, and a body is sealed only to the key of the
+ * verification that its replica passed. The gateway forwards the sealed
+ * body, and can read the request's method, URL and headers and nothing of
+ * its body.
+ *
+ * Without a catalog of the caller's, the gateway selects a caller's first
+ * replica, and the client keeps, for each caller, the replicas that the
+ * gateway named for it and that verified. With one, the replicas of every
+ * caller are the hosts of the model's entry.
  *
  * Creating one performs no I/O.
  */
@@ -268,26 +279,20 @@ internal class GatewayRouter private constructor(
     private val policy: GatewayPolicy,
     private val secret: UserCacheSecret,
     private val suppliedCatalog: (() -> Catalog)?,
-    /** Where the gateway's catalog is: under [baseUrl]. */
-    private val catalogUrl: HttpUrl,
-    private val internals: Internals,
+    /**
+     * What fetches the gateway's answers when it selects a replica; null
+     * with a catalog of the caller's, which the gateway is never asked
+     * about. It holds no thread or connection until it fetches.
+     */
+    private val selections: DocumentFetcher?,
     private val open: (ReplicaKey) -> EnclaveConnection,
 ) : AttestedSender {
     // Never cancelled, so that every call that is enqueued is answered.
     override val scope: CoroutineScope =
         CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(CALL_PARALLELISM) + CoroutineName("tinfoil-gateway-calls"))
 
-    /** Runs the fetches of the catalog; cancelled when the client closes. */
-    private val catalogScope: CoroutineScope =
-        CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1) + CoroutineName("tinfoil-gateway-catalog"))
-
-    // Made here, so that closing the client always finds it. It holds no
-    // thread or connection until it fetches.
-    private val catalogFetcher: DocumentFetcher? =
-        if (suppliedCatalog == null) GatewayCatalog.fetcher(internals.http) else null
-    private val fetchedCatalog: CatalogCache? = catalogFetcher?.let { fetcher ->
-        CatalogCache({ GatewayCatalog.fetch(catalogUrl, fetcher) }, catalogScope, internals.timeSource)
-    }
+    /** The replicas that the gateway named for each caller; null with a catalog of the caller's. */
+    private val named: CallerReplicas? = selections?.let { CallerReplicas() }
 
     private val origin = Origin.of(baseUrl)
     private val lock = Any()
@@ -313,35 +318,22 @@ internal class GatewayRouter private constructor(
     }
 
     /**
-     * The catalog's models that the policy serves, sorted, without
-     * verifying any replica. Only the first fetch of a catalog can fail it.
-     */
-    @Throws(TinfoilException::class, CancellationException::class)
-    suspend fun models(): List<String> {
-        val catalog = catalogNow()
-        return catalog.entries.keys
-            .filter { model ->
-                try {
-                    policy.resolve(model, catalog)
-                    true
-                } catch (_: TinfoilException) {
-                    false
-                }
-            }
-            .sortedWith(CODE_POINT_ORDER)
-    }
-
-    /**
      * The report of a verification, valid now, of a replica that serves
-     * [model]. Replicas are tried in an order that is fixed for the model,
-     * so calling again verifies the same replica while it stays valid.
+     * [model]. With a catalog, replicas are tried in an order that is fixed
+     * for the model, so calling again verifies the same replica while it
+     * stays valid. Without one, the replica is one that the gateway named
+     * for a caller without a credential, as no request asks for it.
      */
     @Throws(TinfoilException::class, CancellationException::class)
     suspend fun ensureVerified(model: String): VerificationReport {
         checkOpen()
         GatewayPolicy.requireNamed(model)
-        val route = policy.resolve(model, catalogNow())
-        val (leased, report) = firstVerified(route, rank(route.hosts, model, first = null), model)
+        val (leased, report) = if (named != null) {
+            candidate(Caller(model, NO_CREDENTIAL), NO_PREFIX)
+        } else {
+            val route = policy.resolve(model, catalogNow())
+            firstVerified(route, rank(route.hosts, model, first = null), model)
+        }
         release(leased.second)
         return report
     }
@@ -362,6 +354,9 @@ internal class GatewayRouter private constructor(
     suspend fun reverify(model: String): VerificationReport {
         checkOpen()
         GatewayPolicy.requireNamed(model)
+        if (named != null) {
+            return reverifyNamed(Caller(model, NO_CREDENTIAL), named)
+        }
         val route = policy.resolve(model, catalogNow())
         var failure: TinfoilException? = null
         for (host in rank(route.hosts, model, first = null).take(MAX_REPLICAS_TRIED)) {
@@ -395,6 +390,34 @@ internal class GatewayRouter private constructor(
     }
 
     /**
+     * [reverify] for [caller], whose replicas are those that the gateway
+     * named: a replica that loses its verification is forgotten for the
+     * caller, and the gateway is asked for another, for at most
+     * [ReplicaSelection.MAX_ANSWERS] replicas.
+     */
+    private suspend fun reverifyNamed(caller: Caller, named: CallerReplicas): VerificationReport {
+        var failure: TinfoilException? = null
+        repeat(ReplicaSelection.MAX_ANSWERS) {
+            val (key, replica) = candidate(caller, NO_PREFIX).first
+            try {
+                val report = replica.connection.reverify()
+                checkOpen()
+                return report
+            } catch (e: TinfoilException) {
+                checkOpen()
+                if (replica.connection.currentVerification != null) {
+                    throw e
+                }
+                failure = e
+            } finally {
+                release(replica)
+            }
+            named.forget(caller, key)
+        }
+        throw checkNotNull(failure)
+    }
+
+    /**
      * Each replica that is kept and has had an attempt to verify it, failed
      * ones included: its current verification and its last attempt.
      */
@@ -415,23 +438,24 @@ internal class GatewayRouter private constructor(
      * names, and returns the response with its body still to be read.
      *
      * The request is checked and prepared before any network I/O; see
-     * [GatewayRequest.prepare]. Then a replica is chosen: the model's
-     * replicas are ranked by the request's cache prefix, so that the
-     * requests of one conversation go to one replica, or in a random order
-     * without one, and the first that verifies is used. One that does not
-     * verify, or that the caller's check rejects, is passed over for the
-     * next, up to [MAX_REPLICAS_TRIED] of them.
+     * [GatewayRequest.prepare]. Then a replica is chosen, as [candidate]
+     * describes: the caller's replicas are ranked by the request's cache
+     * prefix, so that the requests of one conversation go to one replica,
+     * or in a random order without one, and the first that verifies is
+     * used.
      *
      * The gateway may answer that it sent the request to another replica,
      * which cannot open it. That replica is then verified in the same way,
      * and the request is sealed to it and sent again, if its body can be
-     * written again, at most [MAX_REROUTES] times.
+     * written again, at most [MAX_REROUTES] times. A replica that the
+     * gateway names so joins those that it named for the caller.
      *
      * @throws ConfigurationException for a request that is refused, a model
      *   that the client does not serve, and a closed client.
-     * @throws NetworkException if no replica's attestation can be fetched,
-     *   or the gateway keeps routing the request away from the replica that
-     *   it was sealed to.
+     * @throws NetworkException if the gateway cannot be asked for a
+     *   replica, no replica's attestation can be fetched, or the gateway
+     *   keeps routing the request away from the replica that it was sealed
+     *   to.
      * @throws AttestationException if no replica is to be trusted.
      */
     @Throws(IOException::class)
@@ -441,19 +465,19 @@ internal class GatewayRouter private constructor(
         // that is examined here is the body that is sealed.
         val settled = SettledBody.settle(request)
         // Each replica makes these checks too; here they refuse a request
-        // before its body is read, the catalog is, or a replica is verified.
+        // before its body is read or a replica is looked for.
         origin.requireDestinationOf(settled, "the gateway")
         EhbpSealing.checkRequest(settled, cleartext = false)
         // Reading and scanning a body is work for a background thread.
         val prepared = withContext(Background.dispatcher) { GatewayRequest.prepare(settled, secret.value) }
         checkOpen()
         val model = prepared.model
-        // Before the catalog is read, which could otherwise serve it.
+        // Before a replica is looked for, which a gateway or a catalog
+        // could otherwise name for it.
         GatewayPolicy.requireNamed(model)
-        val route = policy.resolve(model, catalogNow())
         val prefix = prepared.cachePrefix
-        val before = synchronized(lock) { rerouted[prefix] }
-        val first = firstVerified(route, rank(route.hosts, prefix, before), model).first
+        val caller = Caller(model, prepared.request.headers("Authorization").firstOrNull().orEmpty())
+        val first = candidate(caller, prefix).first
         var key = first.first
         var replica: Replica? = first.second
 
@@ -483,7 +507,8 @@ internal class GatewayRouter private constructor(
                     )
                 }
                 reroutes++
-                key = route.on(routed)
+                // What the replica is verified against holds for the request.
+                key = key.copy(host = routed)
                 replica?.let(::release)
                 replica = null
                 replica = try {
@@ -492,6 +517,7 @@ internal class GatewayRouter private constructor(
                     throw e.prefixed("following gateway route to enclave ${printable(routed)}")
                 }
                 remember(prefix, routed)
+                named?.learn(caller, key)
             }
         } finally {
             replica?.let(::release)
@@ -558,8 +584,8 @@ internal class GatewayRouter private constructor(
 
     /**
      * Refuses later requests and verifications, ends the requests in flight
-     * and a fetch of the catalog in progress, and closes every replica's
-     * connections.
+     * and a fetch of the gateway's answer in progress, and closes every
+     * replica's connections.
      */
     fun close() {
         val open = synchronized(lock) {
@@ -570,13 +596,10 @@ internal class GatewayRouter private constructor(
             replicas.values.toList()
         }
         // Each refuses its requests now, and closes its connections on a
-        // background thread; so does the fetch of the catalog, since any
-        // thread may call this.
+        // background thread; so does what fetches the gateway's answers,
+        // since any thread may call this.
         open.forEach { it.connection.close() }
-        Background.run {
-            catalogScope.cancel()
-            catalogFetcher?.close()
-        }
+        selections?.let { Background.run { it.close() } }
     }
 
     val isClosed: Boolean get() = synchronized(lock) { closed }
@@ -587,16 +610,100 @@ internal class GatewayRouter private constructor(
         }
     }
 
-    /** The catalog as it is now, for a client that is open before and after the wait for it. */
-    private suspend fun catalogNow(): Catalog {
+    /** What the caller's catalog function returns now. */
+    private fun catalogNow(): Catalog {
         checkOpen()
-        val catalog = fetchedCatalog?.get() ?: try {
+        return try {
             checkNotNull(suppliedCatalog).invoke()
         } catch (e: Exception) {
             throw ConfigurationException("the catalog function failed: ${e.message ?: e.javaClass.simpleName}", cause = e)
         }
-        checkOpen()
-        return catalog
+    }
+
+    /**
+     * A verified replica for [caller]'s request with the cache [prefix],
+     * held for the one that calls this, who has to [release] it, with the
+     * report of its verification.
+     *
+     * With a catalog of the caller's, it is the first of the hosts of the
+     * model's entry, in the prefix's order, that verifies. Otherwise it is
+     * the first that verifies of the replicas that the gateway named for
+     * [caller], in the same order, where one that no longer verifies is
+     * forgotten for the caller; and with none of those, the replica that
+     * the gateway selects.
+     */
+    private suspend fun candidate(caller: Caller, prefix: String): Pair<Pair<ReplicaKey, Replica>, VerificationReport> {
+        val before = synchronized(lock) { rerouted[prefix] }
+        if (named == null) {
+            val route = policy.resolve(caller.model, catalogNow())
+            return firstVerified(route, rank(route.hosts, prefix, before), caller.model)
+        }
+        val known = named.of(caller)
+        for (label in rank(known.map { it.host }, prefix, before)) {
+            coroutineContext.ensureActive()
+            val key = known.first { it.host == label }
+            try {
+                val (replica, report) = verified(key)
+                return Pair(Pair(key, replica), report)
+            } catch (_: TinfoilException) {
+                // A closed client is not a replica's failure.
+                checkOpen()
+                named.forget(caller, key)
+            }
+        }
+        return selected(caller, prefix, named, checkNotNull(selections))
+    }
+
+    /**
+     * The replica that the gateway selects for [caller]'s request with the
+     * cache [prefix], once its attestation document, which comes with the
+     * gateway's answer, verifies under the policy that is resolved for the
+     * model from that answer. A replica that fails is left out of the next
+     * answer, for at most [ReplicaSelection.MAX_ANSWERS] answers; then the
+     * last failure is thrown. A replica that already has a verification
+     * that is valid, from another caller's requests, is not verified again.
+     * A failure to get an answer ends the search, and is thrown.
+     */
+    private suspend fun selected(
+        caller: Caller,
+        prefix: String,
+        named: CallerReplicas,
+        selections: DocumentFetcher,
+    ): Pair<Pair<ReplicaKey, Replica>, VerificationReport> {
+        val exclude = ArrayList<String>()
+        var failure: TinfoilException? = null
+        repeat(ReplicaSelection.MAX_ANSWERS) {
+            coroutineContext.ensureActive()
+            // The verifier library makes the nonce, off the caller's thread.
+            val nonce = withContext(Background.dispatcher) { policy.newNonce() }
+            val answer = try {
+                ReplicaSelection.fetch(selections, baseUrl, caller, prefix, nonce, exclude.toList())
+            } catch (e: TinfoilException) {
+                // A closed client is not the gateway's failure.
+                checkOpen()
+                failure?.let(e::addSuppressed)
+                throw e
+            }
+            // Before the document is verified or anything is sealed.
+            val route = policy.resolve(caller.model, Catalog(mapOf(caller.model to answer.entry)))
+            val key = route.on(answer.label)
+            val replica = Background.making(::release) { replica(key) }
+            try {
+                val report = replica.connection.ensureVerified(answer.document, nonce)
+                checkOpen()
+                named.learn(caller, key)
+                return Pair(Pair(key, replica), report)
+            } catch (e: Throwable) {
+                release(replica)
+                if (e !is TinfoilException) {
+                    throw e
+                }
+                checkOpen()
+                failure = e
+                exclude += answer.label
+            }
+        }
+        throw checkNotNull(failure)
     }
 
     /**
@@ -720,20 +827,11 @@ internal class GatewayRouter private constructor(
         private const val CALL_PARALLELISM = 64
         private const val MAX_PRINTED = 255
 
-        /** Strings in the order of their code points, which is the order of their UTF-8 bytes. */
-        private val CODE_POINT_ORDER = Comparator<String> { a, b ->
-            var i = 0
-            var j = 0
-            var order = 0
-            while (order == 0 && i < a.length && j < b.length) {
-                val x = a.codePointAt(i)
-                val y = b.codePointAt(j)
-                order = x.compareTo(y)
-                i += Character.charCount(x)
-                j += Character.charCount(y)
-            }
-            if (order != 0) order else (a.length - i).compareTo(b.length - j)
-        }
+        /** The `Authorization` of a caller without one, such as a verification that no request asks for. */
+        private const val NO_CREDENTIAL = ""
+
+        /** The cache prefix of a request without one. */
+        private const val NO_PREFIX = ""
 
         /**
          * A router for the gateway at [url], with every option checked
@@ -756,8 +854,8 @@ internal class GatewayRouter private constructor(
             }
             // The URL is the gateway's origin or the URL that it is mounted
             // under, and its path is the mount's, not the API path:
-            // requests, the catalog and the attestation relay all join
-            // under it, whether or not it ends with a slash.
+            // requests, the replica attestation and the attestation relay
+            // all join under it, whether or not it ends with a slash.
             val base = if (given.encodedPath.endsWith("/")) {
                 given
             } else {
@@ -782,15 +880,18 @@ internal class GatewayRouter private constructor(
                     internals = internals,
                 )
             }
-            return GatewayRouter(base, gatewayPolicy, secret, catalog, GatewayCatalog.under(base), internals, open)
+            // Made here, so that closing the client always finds it.
+            val selections = if (catalog == null) DocumentFetcher(internals.http) else null
+            return GatewayRouter(base, gatewayPolicy, secret, catalog, selections, open)
         }
 
         /**
-         * [hosts] in the order in which a request with the cache [prefix]
-         * tries them: by a score that each host has for that prefix, the
-         * highest first, so that a prefix keeps its order when hosts come
-         * and go, and with [first] ahead of the rest if it is one of them.
-         * Without a prefix the order is random.
+         * [hosts], which are a catalog's hosts or a gateway's labels, in
+         * the order in which a request with the cache [prefix] tries them:
+         * by a score that each has for that prefix, the highest first, so
+         * that a prefix keeps its order when hosts come and go, and with
+         * [first] ahead of the rest if it is one of them. Without a prefix
+         * the order is random.
          */
         fun rank(hosts: List<String>, prefix: String, first: String?): List<String> {
             if (prefix.isEmpty()) {
@@ -822,7 +923,7 @@ internal class GatewayRouter private constructor(
 }
 
 /** [text] in quotes, with what could not be read in a message escaped. */
-private fun quote(text: String): String = buildString(text.length + 2) {
+internal fun quote(text: String): String = buildString(text.length + 2) {
     append('"')
     for (c in text) {
         when {

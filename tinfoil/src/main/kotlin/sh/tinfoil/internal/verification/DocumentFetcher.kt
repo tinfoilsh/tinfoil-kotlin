@@ -25,7 +25,8 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 /**
- * Fetches attestation documents, router attestations and catalogs. A document
+ * Fetches attestation documents, router attestations, the replicas that a
+ * gateway selects and catalogs. A document
  * proves itself, so the fetch trusts nothing that it reads; its limits keep a
  * hostile server from costing more than a bounded wait and a bounded amount
  * of memory: HTTPS only, every redirect included, except for a relay on this
@@ -74,9 +75,13 @@ internal class DocumentFetcher(
      * The body of a GET of [url], as [fetch] returns it, together with the
      * headers of the response that it came from, the last of any
      * redirects.
+     *
+     * [requestHeaders] are sent with the request, besides those that
+     * identify the SDK. They may name the caller, so a fetch with them goes
+     * to [url] alone: a redirect is then a failure, and is not followed.
      */
     @Throws(TinfoilException::class)
-    suspend fun fetchWithHeaders(url: HttpUrl, allowLoopbackHttp: Boolean = false): Fetched {
+    suspend fun fetchWithHeaders(url: HttpUrl, allowLoopbackHttp: Boolean = false, requestHeaders: Headers? = null): Fetched {
         val local = Urls.isLoopback(url)
         if (!url.isHttps && !(allowLoopbackHttp && local)) {
             throw ConfigurationException("attestation must be fetched over HTTPS")
@@ -87,7 +92,7 @@ internal class DocumentFetcher(
                 .apply { if (local) proxy(Proxy.NO_PROXY) }
                 .build()
             try {
-                withTimeoutOrNull(timeout) { follow(fetching, url) }
+                withTimeoutOrNull(timeout) { follow(fetching, url, requestHeaders) }
                     ?: throw NetworkException("GET ${describe(url)} timed out after $timeout")
             } finally {
                 pool.evictAll()
@@ -107,12 +112,13 @@ internal class DocumentFetcher(
     /** A response's body, and its headers. */
     class Fetched(val body: ByteArray, val headers: Headers)
 
-    private suspend fun follow(client: OkHttpClient, start: HttpUrl): Fetched {
+    private suspend fun follow(client: OkHttpClient, start: HttpUrl, requestHeaders: Headers?): Fetched {
         var url = start
         var redirects = 0
         while (true) {
             val request = Request.Builder()
                 .url(url)
+                .apply { requestHeaders?.let { headers(it) } }
                 .header(SDK_NAME_HEADER, SdkIdentity.NAME)
                 .header(SDK_VERSION_HEADER, SdkIdentity.VERSION)
                 .build()
@@ -126,6 +132,9 @@ internal class DocumentFetcher(
             when (step) {
                 is Step.Body -> return Fetched(step.bytes, step.headers)
                 is Step.Redirect -> {
+                    if (requestHeaders != null) {
+                        throw NetworkException("GET ${describe(start)}: refusing a redirect of a request that carries the caller's headers")
+                    }
                     if (redirects >= MAX_REDIRECTS) {
                         throw NetworkException("GET ${describe(start)} stopped after $MAX_REDIRECTS redirects")
                     }

@@ -63,11 +63,21 @@ a compile error until the code opts in.
 
 Tinfoil's gateway forwards each request to an enclave that serves the model
 that the request names: a replica of that model. The gateway is not trusted
-with what a request says. `GatewayHttpClient` picks a replica, verifies its
-attestation, and seals the request's body to the key that the attestation
+with what a request says. `GatewayHttpClient` verifies the attestation of a
+replica, and seals the request's body to the key that the attestation
 endorses, so the gateway forwards a body that it cannot read. It does read
 everything else: the URL, the headers, the API key among them, and the name
 of the model.
+
+The gateway selects the replica. A request whose caller, which is its model
+together with its `Authorization` header, has no verified replica yet asks
+the gateway for one, and the gateway answers with the replica's attestation
+document and with the label that it names the replica by. The client
+verifies that document under its own policy before it seals anything, keeps
+the replicas that the gateway names for each caller, and follows the gateway
+when it routes a request to another replica. A label is never resolved or
+connected to. Creating a client does no network I/O: a gateway that cannot
+be reached fails the first request.
 
 ```kotlin
 import sh.tinfoil.ExperimentalTinfoilApi
@@ -78,28 +88,28 @@ import sh.tinfoil.openai.Client
 suspend fun gateway(apiKey: String): Client {
     val gateway = GatewayHttpClient.create()
     val client = Client.create(gateway, apiKey)
-    println(gateway.models())
+    println(gateway.ensureVerified("a-model").verifiedFacts?.codeDigest)
     return client
 }
 ```
 
 A gateway client serves the models that its `modelPins` name, and a model
 without a pin only from the `tinfoil-inference` config registry project that
-the gateway's catalog names for it, which its replicas are verified against;
-a request for any other model fails with a `ConfigurationException` before
-any replica is contacted. A pin names a `tinfoil-inference` project,
+the gateway names for it, which its replicas are verified against; a request
+for any other model fails with a `ConfigurationException` before anything is
+sealed. A pin names a `tinfoil-inference` project,
 `ModelPin(project = "tinfoil-inference/name[@revision][@sha256:digest]")`: a
 pinned model's replicas are verified against that project alone, and against
-one config of it if the pin has a revision or a digest, and the gateway's
-catalog must name that project for the model, or the request fails with an
-`AttestationException` before any replica is contacted. A model without a
+one config of it if the pin has a revision or a digest, and the gateway must
+name that project for the model, or the request fails with an
+`AttestationException` before any document is verified. A model without a
 pin, and a pin without a policy of its own, take the client's `policy`.
 
 A pin may instead name a repository, `ModelPin("tinfoilsh/name[@tag][@sha256:digest]")`,
 which is deprecated: a repository pin matches only v2 collateral, Tinfoil's
 model enclaves attest through `tinfoil-inference` projects, and repository
 pins will be removed together with v2 collateral. A repository pin's
-replicas are verified against that repository alone, and the catalog must
+replicas are verified against that repository alone, and the gateway must
 name it for the model. A pin that names both a project and a repository, or
 neither, is refused with a `ConfigurationException` when the client is
 created. Neither kind of pin is satisfied by collateral for the other
@@ -107,19 +117,28 @@ namespace, even under the same name, because the two namespaces have
 unrelated owners.
 
 The gateway client verifies each model's replicas separately, so its
-`ensureVerified(model)` and `reverify(model)` take the model. `reverify`
-verifies again the replica that `ensureVerified` would return for it. When
-that replica fails with an `AttestationException`, its verification is
-withdrawn and `reverify` moves on to the next replica, as `ensureVerified`
+`ensureVerified(model)` and `reverify(model)` take the model. They verify a
+replica that the gateway selects for a caller without a credential, since
+no request asks for them. `reverify` verifies again the replica that
+`ensureVerified` would return for the model. When that replica fails with an
+`AttestationException`, its verification is withdrawn and `reverify` moves
+on to another replica, which it asks the gateway for, as `ensureVerified`
 then does; any other failure keeps the replica's verification while it is
 valid, and is thrown. `replicas()` returns an entry for each replica that
-the client has tried to verify, with its host, the models requested through
-it, its `current` verification, which follows the rule of
-`currentVerification()` for that replica, and its `lastAttempt`.
+the client has tried to verify, with its host, which is the label that the
+gateway names it by, the models requested through it, its `current`
+verification, which follows the rule of `currentVerification()` for that
+replica, and its `lastAttempt`.
+
+A caller can choose the replicas itself, with the `catalog` option: a
+function that returns, for each model, its project or repository and its
+replicas, such as what `GatewayHttpClient.fetchCatalog(host)` reads from a
+gateway. The client then chooses each request's replica among the hosts of
+the model's entry, for every credential, and never asks the gateway to
+select one.
 
 A request has to name its model, so the calls of the OpenAI SDK that name
-none, such as listing models, are refused; `GatewayHttpClient.models()` lists what
-the client serves. A JSON body that names `model`, `user_cache_secret` or
+none, such as listing models, are refused. A JSON body that names `model`, `user_cache_secret` or
 `cache_salt` twice, or in another case, such as `Model`, is refused too,
 since a server could read another member than the client did.
 `userCacheSecret` scopes the prompt cache as it does for the other clients,

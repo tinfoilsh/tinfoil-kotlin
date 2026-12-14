@@ -133,7 +133,11 @@ private const val REPO_DEPRECATION: String =
  */
 @ExperimentalTinfoilApi
 public class ReplicaVerification internal constructor(
-    /** The replica: a host with an optional port, as the gateway named it. */
+    /**
+     * The replica: its host, with an optional port, in a caller's catalog,
+     * or the label that the gateway names it by, which has the form of a
+     * host and says nothing of where the replica runs.
+     */
     public val host: String,
     models: List<String>,
     /**

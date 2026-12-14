@@ -223,10 +223,17 @@ class MainThreadSafetyTest {
     fun aGatewayClientIsCreatedUsedAndClosedOnTheMainThread() {
         requireLive()
         val gateway = java.net.URI(GatewayHttpClient.DEFAULT_URL).host
-        val (model, entry) = fromMain { GatewayHttpClient.fetchCatalog(gateway) }.entries.entries.first()
-        // A model that the catalog names a project for is served without a pin.
-        val client = fromMain { GatewayHttpClient.create { if (entry.project.isEmpty()) modelPins = mapOf(model to ModelPin(entry.repo)) } }
-        assertTrue(model in fromMain { client.models() })
+        val catalog = fromMain { GatewayHttpClient.fetchCatalog(gateway) }
+        val (model, entry) = catalog.entries.entries.first()
+        // The client is given the catalog, and chooses the replica among
+        // those that it lists. A model that the catalog names a project for
+        // is served without a pin.
+        val client = fromMain {
+            GatewayHttpClient.create {
+                this.catalog = { catalog }
+                if (entry.project.isEmpty()) modelPins = mapOf(model to ModelPin(entry.repo))
+            }
+        }
         fromMain { client.ensureVerified(model) }
         val chat = Request.Builder()
             .url(client.baseUrl.resolve("chat/completions")!!)

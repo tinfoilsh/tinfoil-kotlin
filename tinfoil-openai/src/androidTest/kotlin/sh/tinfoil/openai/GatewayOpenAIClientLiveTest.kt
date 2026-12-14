@@ -28,7 +28,8 @@ import kotlin.time.Duration.Companion.seconds
 /**
  * Drives the OpenAI SDK through Tinfoil's production gateway: each request
  * is sealed to a replica of its model that the native verifier library
- * verified.
+ * verified. Each client is given the gateway's catalog, and chooses its
+ * replicas among those that it lists.
  *
  * These tests reach the network, so they run only when the instrumentation
  * argument `tinfoilIntegration` is `true`. The one that completes a chat
@@ -59,9 +60,13 @@ class GatewayOpenAIClientLiveTest {
     @Suppress("DEPRECATION")
     @Test
     fun theOpenAiSdkReachesAReplicaThroughTheGateway() = live {
-        val (model, entry) = GatewayHttpClient.fetchCatalog(gateway).entries.entries.first()
+        val catalog = GatewayHttpClient.fetchCatalog(gateway)
+        val (model, entry) = catalog.entries.entries.first()
         // A model that the catalog names a project for is served without a pin.
-        val http = GatewayHttpClient.create { if (entry.project.isEmpty()) modelPins = mapOf(model to ModelPin(entry.repo)) }
+        val http = GatewayHttpClient.create {
+            this.catalog = { catalog }
+            if (entry.project.isEmpty()) modelPins = mapOf(model to ModelPin(entry.repo))
+        }
         Client.create(http, NOT_A_KEY) { openAI { maxRetries(0) } }.use { client ->
             val params = ChatCompletionCreateParams.builder().model(model).addUserMessage("hello").maxCompletionTokens(8).build()
             val error = assertFailsWith<OpenAIServiceException> { client.openAI.chat().completions().create(params) }
@@ -78,9 +83,13 @@ class GatewayOpenAIClientLiveTest {
     @Test
     fun aChatIsCompletedAndStreamedThroughTheGateway() = live {
         val key = apiKey()
-        val (model, entry) = GatewayHttpClient.fetchCatalog(gateway).entries.entries.first()
+        val catalog = GatewayHttpClient.fetchCatalog(gateway)
+        val (model, entry) = catalog.entries.entries.first()
         // A model that the catalog names a project for is served without a pin.
-        val http = GatewayHttpClient.create { if (entry.project.isEmpty()) modelPins = mapOf(model to ModelPin(entry.repo)) }
+        val http = GatewayHttpClient.create {
+            this.catalog = { catalog }
+            if (entry.project.isEmpty()) modelPins = mapOf(model to ModelPin(entry.repo))
+        }
         Client.create(http, key).use { client ->
             val params = ChatCompletionCreateParams.builder().model(model)
                 .addUserMessage("Reply with the single word: ready").maxCompletionTokens(64).build()

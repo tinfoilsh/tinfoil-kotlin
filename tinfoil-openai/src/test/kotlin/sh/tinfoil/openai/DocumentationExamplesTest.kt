@@ -90,7 +90,7 @@ class DocumentationExamplesTest {
     private suspend fun gateway(apiKey: String): Client {
         val gateway = GatewayHttpClient.create()
         val client = Client.create(gateway, apiKey)
-        println(gateway.models())
+        println(gateway.ensureVerified("a-model").verifiedFacts?.codeDigest)
         return client
     }
 

@@ -23,7 +23,9 @@ import kotlin.time.Duration.Companion.seconds
 /**
  * Reads the catalog of Tinfoil's production gateway, verifies a replica of
  * one of its models through the gateway with the native verifier library,
- * and sends requests that are sealed to that replica.
+ * and sends requests that are sealed to that replica. Each client is given
+ * the catalog that was read, and chooses its replicas among those that it
+ * lists.
  *
  * These tests reach the network, so they run only when the instrumentation
  * argument `tinfoilIntegration` is `true`. Those that complete a chat need an
@@ -78,6 +80,7 @@ class GatewayLiveTest {
         val catalog = GatewayHttpClient.fetchCatalog(gateway)
         val model = catalog.entries.keys.first()
         GatewayHttpClient.create {
+            this.catalog = { catalog }
             // A model that the catalog names a project for is served without a pin.
             if (catalog[model]!!.project.isEmpty()) {
                 modelPins = mapOf(model to ModelPin(catalog[model]!!.repo))
@@ -85,9 +88,6 @@ class GatewayLiveTest {
             onVerificationAttempt = { _, attempt -> results += attempt }
         }.use { client ->
             assertEquals(GatewayHttpClient.DEFAULT_URL, client.baseUrl.toString())
-            val models = client.models()
-            Log.i(TAG, "models: $models")
-            assertTrue(model in models, "$models")
             assertEquals(emptyList(), client.replicas(), "creating a client verifies nothing")
 
             val report = client.ensureVerified(model)
@@ -140,22 +140,26 @@ class GatewayLiveTest {
         assumeTrue("the catalog serves no model from a project", pinnable.isNotEmpty())
         val (model, entry) = pinnable.entries.first()
         GatewayHttpClient.create {
+            this.catalog = { catalog }
             modelPins = mapOf(model to ModelPin(project = entry.project))
         }.use { client ->
-            assertTrue(model in client.models())
             assertNotNull(client.ensureVerified(model).verifiedFacts)
             val replica = client.replicas().single()
             assertEquals(entry.project, replica.reference)
             assertEquals(model, replica.pinnedModel)
         }
         // A pin to another project than the one that serves the model: no replica is tried.
-        GatewayHttpClient.create { modelPins = mapOf(model to ModelPin(project = "${entry.project}-other")) }.use { client ->
+        GatewayHttpClient.create {
+            this.catalog = { catalog }
+            modelPins = mapOf(model to ModelPin(project = "${entry.project}-other"))
+        }.use { client ->
             val error = assertFailsWith<AttestationException> { client.ensureVerified(model) }
             Log.i(TAG, "a pin to another project: ${error.detail}")
             assertEquals(emptyList(), client.replicas())
         }
         // A pin to a revision that the replicas do not run.
         GatewayHttpClient.create {
+            this.catalog = { catalog }
             modelPins = mapOf(model to ModelPin(project = "${entry.project}@v0.0.0-no-such-revision"))
         }.use { client ->
             val error = assertFailsWith<TinfoilException> { client.ensureVerified(model) }
@@ -175,9 +179,9 @@ class GatewayLiveTest {
         val (model, entry) = pinnable.entries.first()
         val other = pinnable.keys.firstOrNull { it != model }
         GatewayHttpClient.create {
+            this.catalog = { catalog }
             modelPins = mapOf(model to ModelPin(entry.repo))
         }.use { client ->
-            assertEquals(listOf(model), client.models().filter { it in pinnable })
             val verification = client.ensureVerified(model).verifiedFacts
             assertEquals(entry.repo, verification?.configRepo ?: entry.repo)
             assertEquals(model, client.replicas().single().pinnedModel)
@@ -186,13 +190,19 @@ class GatewayLiveTest {
             }
         }
         // A pin to another repository than the one that serves the model.
-        GatewayHttpClient.create { modelPins = mapOf(model to ModelPin("${entry.repo}-other")) }.use { client ->
+        GatewayHttpClient.create {
+            this.catalog = { catalog }
+            modelPins = mapOf(model to ModelPin("${entry.repo}-other"))
+        }.use { client ->
             val error = assertFailsWith<AttestationException> { client.ensureVerified(model) }
             Log.i(TAG, "a pin to another repository: ${error.detail}")
             assertTrue(client.replicas().all { it.lastAttempt.error != null }, "every replica that was tried failed")
         }
         // A pin to a release that the replicas do not run.
-        GatewayHttpClient.create { modelPins = mapOf(model to ModelPin("${entry.repo}@v0.0.0-no-such-release")) }.use { client ->
+        GatewayHttpClient.create {
+            this.catalog = { catalog }
+            modelPins = mapOf(model to ModelPin("${entry.repo}@v0.0.0-no-such-release"))
+        }.use { client ->
             val error = assertFailsWith<TinfoilException> { client.ensureVerified(model) }
             Log.i(TAG, "a pin to a release that is not running: ${error.message}")
             assertTrue(error is AttestationException, "$error")
