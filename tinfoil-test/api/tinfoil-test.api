@@ -1,0 +1,35 @@
+public final class sh/tinfoil/test/TestVerifications {
+	public static final field INSTANCE Lsh/tinfoil/test/TestVerifications;
+	public final fun artifact-73tcWZM (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/time/Instant;)Lsh/tinfoil/ArtifactVerification;
+	public static synthetic fun artifact-73tcWZM$default (Lsh/tinfoil/test/TestVerifications;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/time/Instant;ILjava/lang/Object;)Lsh/tinfoil/ArtifactVerification;
+	public final fun config-nnArxN8 (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/time/Instant;Ljava/lang/String;Ljava/time/Instant;)Lsh/tinfoil/ConfigVerification;
+	public static synthetic fun config-nnArxN8$default (Lsh/tinfoil/test/TestVerifications;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/time/Instant;Ljava/lang/String;Ljava/time/Instant;ILjava/lang/Object;)Lsh/tinfoil/ConfigVerification;
+	public final fun cryptoMaterial (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Lsh/tinfoil/CryptoMaterial;
+	public final fun expectedFacts (Lsh/tinfoil/ArtifactVerification;Ljava/lang/String;Lsh/tinfoil/ConfigVerification;Lsh/tinfoil/ArtifactVerification;Lsh/tinfoil/Measurement;Lsh/tinfoil/Measurement;)Lsh/tinfoil/ExpectedFacts;
+	public static synthetic fun expectedFacts$default (Lsh/tinfoil/test/TestVerifications;Lsh/tinfoil/ArtifactVerification;Ljava/lang/String;Lsh/tinfoil/ConfigVerification;Lsh/tinfoil/ArtifactVerification;Lsh/tinfoil/Measurement;Lsh/tinfoil/Measurement;ILjava/lang/Object;)Lsh/tinfoil/ExpectedFacts;
+	public final fun getLAYERS ()Ljava/util/List;
+	public final fun hpkeKey (Ljava/lang/String;)Lsh/tinfoil/CryptoMaterial;
+	public final fun hpkePqKey (Ljava/lang/String;)Lsh/tinfoil/CryptoMaterial;
+	public final fun measuredFacts (Lsh/tinfoil/Measurement;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Lsh/tinfoil/MeasuredFacts;
+	public static synthetic fun measuredFacts$default (Lsh/tinfoil/test/TestVerifications;Lsh/tinfoil/Measurement;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Lsh/tinfoil/MeasuredFacts;
+	public final fun metadata (Ljava/time/Instant;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Lsh/tinfoil/VerificationMetadata;
+	public static synthetic fun metadata$default (Lsh/tinfoil/test/TestVerifications;Ljava/time/Instant;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Lsh/tinfoil/VerificationMetadata;
+	public final fun misconfigured (Ljava/lang/String;)Lsh/tinfoil/VerificationAttempt$Failed;
+	public final fun partialFacts (Lsh/tinfoil/ExpectedFacts;Lsh/tinfoil/MeasuredFacts;)Lsh/tinfoil/PartialFacts;
+	public static synthetic fun partialFacts$default (Lsh/tinfoil/test/TestVerifications;Lsh/tinfoil/ExpectedFacts;Lsh/tinfoil/MeasuredFacts;ILjava/lang/Object;)Lsh/tinfoil/PartialFacts;
+	public final fun passed (Lsh/tinfoil/VerificationReport;)Lsh/tinfoil/VerificationAttempt$Passed;
+	public final fun passedReport (Lsh/tinfoil/VerifiedFacts;Lsh/tinfoil/VerificationMetadata;Ljava/util/List;)Lsh/tinfoil/VerificationReport;
+	public static synthetic fun passedReport$default (Lsh/tinfoil/test/TestVerifications;Lsh/tinfoil/VerifiedFacts;Lsh/tinfoil/VerificationMetadata;Ljava/util/List;ILjava/lang/Object;)Lsh/tinfoil/VerificationReport;
+	public final fun refused (Ljava/lang/String;)Lsh/tinfoil/VerificationAttempt$Failed;
+	public final fun rejected (Lsh/tinfoil/VerificationReport;)Lsh/tinfoil/VerificationAttempt$Failed;
+	public final fun rejectedReport-aDjz3e4 (Ljava/lang/String;Ljava/lang/String;Lsh/tinfoil/PartialFacts;Lsh/tinfoil/VerificationMetadata;Ljava/util/List;)Lsh/tinfoil/VerificationReport;
+	public static synthetic fun rejectedReport-aDjz3e4$default (Lsh/tinfoil/test/TestVerifications;Ljava/lang/String;Ljava/lang/String;Lsh/tinfoil/PartialFacts;Lsh/tinfoil/VerificationMetadata;Ljava/util/List;ILjava/lang/Object;)Lsh/tinfoil/VerificationReport;
+	public final fun step-ysONU9g (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Lsh/tinfoil/Step;
+	public static synthetic fun step-ysONU9g$default (Lsh/tinfoil/test/TestVerifications;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Lsh/tinfoil/Step;
+	public final fun tlsKey (Ljava/lang/String;)Lsh/tinfoil/CryptoMaterial;
+	public final fun unreachable (Ljava/lang/String;Ljava/lang/Integer;)Lsh/tinfoil/VerificationAttempt$Failed;
+	public static synthetic fun unreachable$default (Lsh/tinfoil/test/TestVerifications;Ljava/lang/String;Ljava/lang/Integer;ILjava/lang/Object;)Lsh/tinfoil/VerificationAttempt$Failed;
+	public final fun verifiedFacts (Ljava/lang/String;Ljava/time/Instant;Ljava/lang/String;Ljava/lang/String;Lsh/tinfoil/Measurement;Lsh/tinfoil/Measurement;Ljava/util/List;Lsh/tinfoil/ConfigVerification;Lsh/tinfoil/ArtifactVerification;Lsh/tinfoil/ArtifactVerification;)Lsh/tinfoil/VerifiedFacts;
+	public static synthetic fun verifiedFacts$default (Lsh/tinfoil/test/TestVerifications;Ljava/lang/String;Ljava/time/Instant;Ljava/lang/String;Ljava/lang/String;Lsh/tinfoil/Measurement;Lsh/tinfoil/Measurement;Ljava/util/List;Lsh/tinfoil/ConfigVerification;Lsh/tinfoil/ArtifactVerification;Lsh/tinfoil/ArtifactVerification;ILjava/lang/Object;)Lsh/tinfoil/VerifiedFacts;
+}
+

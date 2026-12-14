@@ -36,7 +36,7 @@ jobs:
           # Pull requests read the cache and never write it.
           cache-read-only: ${{ github.ref != 'refs/heads/main' }}
 
-      # In both modules, tinfoil and tinfoil-openai. The build downloads the
+      # In every module: tinfoil, tinfoil-openai and tinfoil-test. The build downloads the
       # verifier library of the tinfoil-go release in tinfoil-go.properties,
       # and fails unless its SHA-256 is the pinned one. Lint and the API
       # check run in the job lint, at the same time as this one.

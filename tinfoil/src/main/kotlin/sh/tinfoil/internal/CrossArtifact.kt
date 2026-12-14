@@ -21,6 +21,13 @@ public object CrossArtifact {
     @JvmSynthetic
     public suspend fun <T : AutoCloseable> creating(block: suspend () -> T): T = Background.creating(block)
 
+    /**
+     * [ReportParts], for `tinfoil-test`, which builds reports and attempts
+     * for apps' tests from them.
+     */
+    @get:JvmSynthetic
+    public val reportParts: ReportParts get() = ReportParts
+
     /** A [ConfigurationException], whose constructor is this artifact's. */
     @JvmSynthetic
     public fun configurationException(detail: String, cause: Throwable? = null): ConfigurationException =

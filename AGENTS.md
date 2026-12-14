@@ -4,8 +4,8 @@ Guidance for AI agents working in this repository.
 
 ## Layout
 
-The SDK is two Android library modules, which become two artifacts with one
-version. A class's package names its artifact.
+The SDK is three Android library modules, which become three artifacts with
+one version. A class's package names its artifact.
 
 - `tinfoil/`: the artifact `tinfoil`, in the package `sh.tinfoil`: the
   bundled verifier library, the attested HTTP clients, their options and
@@ -19,6 +19,12 @@ version. A class's package names its artifact.
   built on top of an attested HTTP client, its options and `TinfoilEvent`. Its
   implementation detail is under `sh.tinfoil.openai.internal`. It depends on
   `tinfoil` and on the OpenAI SDK, and has no native library of its own.
+- `tinfoil-test/`: the artifact `tinfoil-test`, in the package
+  `sh.tinfoil.test` and nowhere else: `TestVerifications`, which builds
+  verification reports and attempts for apps' tests, keeping the invariants
+  of a client's reports. Apps depend on it for tests only. It reaches the
+  constructors of those types through `CrossArtifact.reportParts`, and has
+  nothing else of `tinfoil`'s beyond its public API.
 - `tinfoil/src/testFixtures`: the fakes and test servers that the tests of
   both modules share, in `sh.tinfoil.testing`. They are sources of `tinfoil`
   so that they can use its internals. What is public in them is what the
@@ -96,15 +102,19 @@ A task that is named without a module runs in both modules; `:tinfoil:` or
   Kotlin's `internal` is public to Java; a public class has no ordinary
   member that takes one. Classes under `sh.tinfoil.internal` stay visible to
   Java as such, and are not an API.
-- `tinfoil-openai` uses `tinfoil` through its public API and through what is
-  marked `@InternalTinfoilApi`, and nothing else: Kotlin's `internal` ends at
-  the module. Everything that is marked is in or named by
-  `sh.tinfoil.internal.CrossArtifact`. Keep that set as small as it is. It
-  is left out of the API dumps (`nonPublicMarkers` in the root build file)
-  and has no compatibility promise, which is sound only because the two
-  artifacts are released together and `tinfoil-openai` depends on exactly
-  its own version of `tinfoil`; keep that so. A
-  marked function is `@JvmSynthetic`.
+- `tinfoil-openai` and `tinfoil-test` use `tinfoil` through its public API
+  and through what is marked `@InternalTinfoilApi`, and nothing else:
+  Kotlin's `internal` ends at the module. Everything that is marked is in or
+  named by `sh.tinfoil.internal.CrossArtifact`. Keep that set as small as it
+  is. It is left out of the API dumps (`nonPublicMarkers` in the root build
+  file) and has no compatibility promise, which is sound only because the
+  artifacts are released together and each depends on exactly its own
+  version of `tinfoil`; keep that so. A marked function is `@JvmSynthetic`.
+- `ReportParts`, which `CrossArtifact` names, only constructs reports,
+  facts, attempts and exceptions. A report authorizes nothing and a client
+  binds its connections only to the facts of its own verification, so what
+  it builds never reaches a client's trust; keep it that way, and keep the
+  invariants of a client's reports in `tinfoil-test`.
 - Nothing that is marked `@InternalTinfoilApi` may take or reveal a verifier,
   a trust anchor, a clock or a proxy: an app that opts in must gain nothing
   that weakens verification. The seams for those stay `internal` to

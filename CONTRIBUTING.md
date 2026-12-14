@@ -2,8 +2,9 @@
 
 ## Development
 
-The SDK is two Android library modules: `tinfoil`, the verifier and the
-attested HTTP clients, and `tinfoil-openai`, the OpenAI clients over them.
+The SDK is three Android library modules: `tinfoil`, the verifier and the
+attested HTTP clients; `tinfoil-openai`, the OpenAI clients over them; and
+`tinfoil-test`, which builds verification reports for apps' tests.
 Building them needs JDK 17 and the Android SDK (`ANDROID_HOME`):
 
 ```bash
@@ -153,16 +154,17 @@ The SDK's version is `version` in `gradle.properties`, for both modules, and
 
 ### Releasing
 
-[JitPack](https://jitpack.io/#tinfoilsh/tinfoil-kotlin) builds both artifacts
+[JitPack](https://jitpack.io/#tinfoilsh/tinfoil-kotlin) builds the artifacts
 from a release tag, with `jitpack.yml`, and serves them as
-`com.github.tinfoilsh.tinfoil-kotlin:tinfoil:<tag>` and
-`com.github.tinfoilsh.tinfoil-kotlin:tinfoil-openai:<tag>`. To release, set
+`com.github.tinfoilsh.tinfoil-kotlin:tinfoil:<tag>`,
+`com.github.tinfoilsh.tinfoil-kotlin:tinfoil-openai:<tag>` and
+`com.github.tinfoilsh.tinfoil-kotlin:tinfoil-test:<tag>`. To release, set
 `version` in `gradle.properties` to the new version, update the version in
 the README's install section, commit, and tag that commit `v<version>`. The
 first request for the artifacts makes JitPack build them; its log is at
 `https://jitpack.io/com/github/tinfoilsh/tinfoil-kotlin/tinfoil/<tag>/build.log`.
 
-The public API of each module is pinned, in `tinfoil/api/tinfoil.api` and
-`tinfoil-openai/api/tinfoil-openai.api`, and `apiCheck` fails when the code
+The public API of each module is pinned, in `tinfoil/api/tinfoil.api`,
+`tinfoil-openai/api/tinfoil-openai.api` and `tinfoil-test/api/tinfoil-test.api`, and `apiCheck` fails when the code
 and those files disagree. After a deliberate change to the API, run
 `./gradlew apiDump` and commit the result.

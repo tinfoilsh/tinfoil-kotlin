@@ -133,6 +133,39 @@ or treat it as proof that a verification took place; the client binds its
 connections only to the verified facts of a verification that it ran
 itself.
 
+## Testing what an app shows
+
+A report's constructors are the SDK's own, so that only a verification
+produces one. For an app's tests, the artifact `tinfoil-test` builds them,
+keeping the invariants of a client's reports: `TestVerifications` makes the
+report of a verification that passed, or of one that the verifier rejected
+at a given layer, with its partial facts, and the attempts that a client
+reports for them, failures without a report included:
+
+```kotlin
+import sh.tinfoil.Measurement
+import sh.tinfoil.VerificationLayer
+import sh.tinfoil.test.TestVerifications
+import java.time.Instant
+
+val report = TestVerifications.rejectedReport(
+    failedLayer = VerificationLayer.POLICY,
+    message = "the measurements do not match",
+    partialFacts = TestVerifications.partialFacts(
+        measured = TestVerifications.measuredFacts(
+            cpu = Measurement("https://tinfoil.sh/predicate/sev-snp-guest/v2", listOf("ab".repeat(48))),
+        ),
+    ),
+    metadata = TestVerifications.metadata(Instant.parse("2026-12-14T10:00:00Z"), host = "enclave.example.com"),
+)
+// The attempt that onVerificationAttempt hands the app: an
+// AttestationException whose cause is a VerificationException with the report.
+val attempt = TestVerifications.rejected(report)
+```
+
+Depend on it for tests only. What it builds holds what the test gives it
+and proves nothing; a client never binds a connection to it.
+
 ## Errors
 
 Creating a client throws this SDK's exceptions, which are `IOException`s:
