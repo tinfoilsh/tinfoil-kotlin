@@ -603,6 +603,31 @@ class GatewayHttpClientTest {
     }
 
     @Test
+    fun aLabelThatTheGatewayNamesTwiceWithDifferentProjectsIsTriedOnceUnderEach() = test {
+        // The first answer names the replica with a project that it is not
+        // launched from. The second names it again, though it was left out,
+        // with the project that it is launched from.
+        val projects = listOf("tinfoil-inference/one", "tinfoil-inference/two")
+        gateway.selection = { gateway.selected("same.example", project = projects[minOf(gateway.selections.size, projects.size) - 1]) }
+        gateway.endorse = { replica, pin -> if (pin.project == "tinfoil-inference/two") gateway.endorsement(replica) else gateway.refuse() }
+        val client = gateway.client(modelPins = emptyMap())
+
+        client.execute(client.post(chat())).close()
+
+        assertEquals(
+            listOf("same.example" to Pin(project = "tinfoil-inference/one"), "same.example" to Pin(project = "tinfoil-inference/two")),
+            gateway.verified,
+        )
+        assertEquals(listOf(emptyList(), listOf("same.example")), gateway.selections.map { it.exclude })
+        assertEquals("same.example", gateway.received.single().request.getHeader("X-Tinfoil-Seal"))
+        // Each has its entry: the one that failed with its failure.
+        assertEquals(
+            listOf("tinfoil-inference/one" to false, "tinfoil-inference/two" to true),
+            client.replicas().map { it.reference to (it.current != null) },
+        )
+    }
+
+    @Test
     fun reverifyAsksTheGatewayForAnotherReplicaWhenOneLosesItsVerification() = test {
         gateway.serve("m" to ("tinfoilsh/m" to listOf("first.example", "second.example")))
         val client = gateway.client()

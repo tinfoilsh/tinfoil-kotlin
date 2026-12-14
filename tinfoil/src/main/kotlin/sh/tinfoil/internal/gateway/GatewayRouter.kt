@@ -642,9 +642,9 @@ internal class GatewayRouter private constructor(
      * With a catalog of the caller's, it is the first of the hosts of the
      * model's entry, in the prefix's order, that verifies. Otherwise it is
      * the first that verifies of the replicas that the gateway named for
-     * [caller], in the same order, where one that no longer verifies is
-     * forgotten for the caller; and with none of those, the replica that
-     * the gateway selects.
+     * [caller], in the order that [order] gives them, where one that no
+     * longer verifies is forgotten for the caller; and with none of those,
+     * the replica that the gateway selects.
      */
     private suspend fun candidate(caller: Caller, prefix: String): Pair<Pair<ReplicaKey, Replica>, VerificationReport> {
         val before = synchronized(lock) { rerouted[prefix] }
@@ -652,10 +652,8 @@ internal class GatewayRouter private constructor(
             val route = policy.resolve(caller.model, catalogNow())
             return firstVerified(route, rank(route.hosts, prefix, before), caller.model)
         }
-        val known = named.of(caller)
-        for (label in rank(known.map { it.host }, prefix, before)) {
+        for (key in order(named.of(caller), prefix, before)) {
             coroutineContext.ensureActive()
-            val key = known.first { it.host == label }
             try {
                 val (replica, report) = verified(key)
                 return Pair(Pair(key, replica), report)
@@ -903,6 +901,17 @@ internal class GatewayRouter private constructor(
             val selections = if (catalog == null) DocumentFetcher(internals.http) else null
             return GatewayRouter(base, gatewayPolicy, secret, catalog, selections, ModelList(internals.http, Urls.isLoopback(base)), open)
         }
+
+        /**
+         * [known], the replicas that the gateway named for a caller, in the
+         * order in which a request with the cache [prefix] tries them: by
+         * their labels, as [rank] orders those, and each once. Two that the
+         * gateway named by one label, to be verified against different
+         * references, follow each other in the order in which they were
+         * learnt.
+         */
+        fun order(known: List<ReplicaKey>, prefix: String, first: String?): List<ReplicaKey> =
+            rank(known.map { it.host }.distinct(), prefix, first).flatMap { label -> known.filter { it.host == label } }
 
         /**
          * [hosts], which are a catalog's hosts or a gateway's labels, in

@@ -46,6 +46,28 @@ class GatewayRankTest {
     }
 
     @Test
+    fun aCallersReplicasAreTriedByTheirLabelsAndEachOnce() {
+        // The gateway named one label twice, to be verified against two projects.
+        val one = ReplicaKey("same.example", "tinfoil-inference/one", "m")
+        val two = ReplicaKey("same.example", "tinfoil-inference/two", "m")
+        val other = ReplicaKey("other.example", "tinfoil-inference/one", "m")
+        for (prefix in listOf("", "x", "test-model", "gpt-oss-120b")) {
+            val order = GatewayRouter.order(listOf(one, other, two), prefix, null)
+            assertEquals(3, order.size, prefix)
+            assertEquals(setOf(one, other, two), order.toSet(), prefix)
+            assertEquals(order.indexOf(one) + 1, order.indexOf(two), "the two of one label follow each other, as they were learnt")
+        }
+        // The labels go in the order of their scores, and the one that the gateway last chose first.
+        assertEquals(
+            GatewayRouter.rank(listOf("same.example", "other.example"), "x", null),
+            GatewayRouter.order(listOf(one, other, two), "x", null).map { it.host }.distinct(),
+        )
+        assertEquals(listOf(other, one, two), GatewayRouter.order(listOf(one, other, two), "x", "other.example"))
+        assertEquals(listOf(one, two, other), GatewayRouter.order(listOf(one, other, two), "x", "same.example"))
+        assertEquals(emptyList(), GatewayRouter.order(emptyList(), "x", null))
+    }
+
+    @Test
     fun withoutAPrefixTheOrderIsRandom() {
         val many = (1..50).map { "h$it.example" }
         val orders = (1..20).map { GatewayRouter.rank(many, "", null) }
