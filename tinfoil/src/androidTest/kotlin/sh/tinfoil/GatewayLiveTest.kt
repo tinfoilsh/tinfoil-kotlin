@@ -126,7 +126,7 @@ class GatewayLiveTest {
 
             // A request that names no model, and a model that is not served.
             assertFailsWith<ConfigurationException> {
-                client.execute(Request.Builder().url(client.baseUrl.resolve("v1/models")!!).build())
+                client.execute(Request.Builder().url(client.baseUrl.resolve("v1/files")!!).build())
             }
             assertFailsWith<ConfigurationException> { client.ensureVerified("no-such-model") }
         }

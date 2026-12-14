@@ -169,7 +169,10 @@ A task that is named without a module runs in both modules; `:tinfoil:` or
   recurses on its input. The client routes on the same model that the server will
   read: a body or an upload in which two parsers could find different
   models is refused, not interpreted, and a request that names no model is
-  refused before a replica is looked for. The client's cache secret never
+  refused before a replica is looked for. The one exception is a `GET` for
+  the model list, which the gateway answers itself: it is sent to the
+  gateway as it is, with nothing sealed and no header added, on connections
+  that follow no redirect, and nothing depends on its answer. The client's cache secret never
   leaves the device on this route; only the salt that is derived from it
   does.
 - Every export of the gateway route carries `@ExperimentalTinfoilApi`, its

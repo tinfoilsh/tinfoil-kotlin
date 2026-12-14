@@ -30,6 +30,7 @@ import sh.tinfoil.testing.FakeVerifier
 import sh.tinfoil.testing.TestGateway
 import sh.tinfoil.testing.awaitUntil
 import sh.tinfoil.testing.facts
+import sh.tinfoil.testing.httpsServer
 import sh.tinfoil.testing.containsText
 import java.io.IOException
 import java.io.InterruptedIOException
@@ -692,6 +693,115 @@ class GatewayHttpClientTest {
         client.executeRecoverable(unsealed).use { assertNull(it.recoveryToken) }
     }
 
+    // The model list.
+
+    @Test
+    fun aRequestForTheModelListIsSentToTheGatewayAsItIsAndItsAnswerReturnedAsItIs() = test {
+        val list = """{"object":"list","data":[{"id":"m","object":"model"}]}"""
+        // The gateway's origin, and a gateway that is mounted under a path.
+        for (mount in listOf("/", "/mount/")) {
+            TestGateway(mount).use { at ->
+                at.answer = { MockResponse().setResponseCode(203).setHeader("X-Gateway", "its own").setBody(list) }
+                val reads = AtomicInteger()
+                val supplied = at.client(catalog = {
+                    reads.incrementAndGet()
+                    entries("m" to ("tinfoilsh/m" to listOf("a.example")))
+                })
+                // Under any API path, with a credential or without one.
+                val requests = listOf(
+                    Triple(at.client(), "v1/models", "Bearer $API_KEY"),
+                    Triple(at.client(), "openai/v1/models?limit=2", null),
+                    Triple(supplied, "models", "Bearer $API_KEY"),
+                )
+                for ((client, path, authorization) in requests) {
+                    val request = Request.Builder().url(client.baseUrl.resolve(path)!!).header("X-Custom", "kept")
+                        .apply { authorization?.let { header("Authorization", it) } }.build()
+
+                    client.executeRecoverable(request).use { answered ->
+                        assertEquals(203, answered.response.code)
+                        assertEquals("its own", answered.response.header("X-Gateway"))
+                        assertEquals(list, answered.response.body!!.string())
+                        assertNull(answered.recoveryToken)
+                    }
+
+                    val sent = at.received.last().request
+                    assertEquals("GET", sent.method)
+                    assertEquals(request.url, sent.requestUrl)
+                    assertEquals(authorization, sent.getHeader("Authorization"))
+                    assertEquals("kept", sent.getHeader("X-Custom"))
+                    val added = listOf("X-Tinfoil-Model", "X-Tinfoil-Seal", "X-Tinfoil-Cache-Prefix", ENCLAVE_URL_HEADER, "Ehbp-Encapsulated-Key", "Expect")
+                    for (header in added) {
+                        assertNull(sent.getHeader(header), header)
+                    }
+                    assertEquals(emptyList(), client.replicas())
+                }
+                // No replica was selected or verified, and no catalog was read.
+                assertEquals(requests.size, at.server.requestCount)
+                assertEquals(0, at.verifications)
+                assertEquals(0, reads.get())
+            }
+        }
+    }
+
+    @Test
+    fun onlyAGetWhosePathEndsWithModelsAsksForTheModelList() = test {
+        gateway.serve("m" to ("tinfoilsh/m" to listOf("a.example")))
+        val client = gateway.client()
+        fun to(path: String) = Request.Builder().url(client.baseUrl.resolve(path)!!)
+        val others = listOf(
+            to("v1/models/m").build(),
+            to("v1/models/").build(),
+            to("v1/modelsets").build(),
+            to("v1/models").head().build(),
+            to("v1/models").delete().build(),
+            to("v1/models").post("{}".toRequestBody(JSON)).build(),
+        )
+        for (request in others) {
+            // Each is handled as any other request: it has to name its
+            // model, and goes to a replica of it.
+            val error = assertFailsWith<ConfigurationException>(request.toString()) { client.execute(request) }
+            assertTrue(error.detail.startsWith("the request names no model"), error.detail)
+            client.execute(request.newBuilder().header("X-Tinfoil-Model", "m").build()).close()
+            assertEquals("a.example", gateway.received.last().request.getHeader("X-Tinfoil-Seal"), request.toString())
+        }
+        assertEquals(others.size, gateway.received.size)
+        assertEquals(1, gateway.selections.size)
+    }
+
+    @Test
+    fun aRequestForTheModelListStaysOnTheGateway() = test {
+        val client = gateway.client()
+        httpsServer(gateway.authority.issue()).use { elsewhere ->
+            // The request is not sealed, so nothing but its destination
+            // keeps it, and the credential that it carries, on the gateway:
+            // a redirect is returned as the gateway's answer, and not followed.
+            val locations = listOf("https://localhost:${elsewhere.port}/v1/models", "http://${gateway.host}/v1/models", "/v1/models?again")
+            for (location in locations) {
+                gateway.answer = { MockResponse().setResponseCode(307).setHeader("Location", location) }
+                client.execute(client.models()).use { response ->
+                    assertEquals(307, response.code)
+                    assertEquals(location, response.header("Location"))
+                }
+            }
+            assertEquals(locations.size, gateway.server.requestCount)
+            // One that names another origin, or plain HTTP, is refused before any I/O.
+            for (url in listOf("https://localhost:${elsewhere.port}/v1/models", "http://${gateway.host}/v1/models")) {
+                val request = Request.Builder().url(url).header("Authorization", "Bearer $API_KEY").build()
+                assertFailsWith<ConfigurationException>(url) { client.execute(request) }
+                assertIs<ConfigurationException>(assertFailsWith<IOException> { client.newCall(request).execute() })
+            }
+            assertEquals(locations.size, gateway.server.requestCount)
+            assertEquals(0, elsewhere.requestCount)
+        }
+
+        // A closed client sends no such request either.
+        client.close()
+        assertFailsWith<ConfigurationException> { client.execute(client.models()) }
+    }
+
+    private fun GatewayHttpClient.models(): Request =
+        Request.Builder().url(baseUrl.resolve("v1/models")!!).header("Authorization", "Bearer $API_KEY").build()
+
     // Requests that are refused.
 
     @Test
@@ -745,7 +855,7 @@ class GatewayHttpClientTest {
         for (client in listOf(gateway.client(), supplied)) {
             val before = reads.get()
             val unnamed = listOf(
-                Request.Builder().url(client.baseUrl.resolve("v1/models")!!).build(),
+                Request.Builder().url(client.baseUrl.resolve("v1/files")!!).build(),
                 client.post("{}"),
                 client.post("""{"model":""}"""),
                 client.post("""{"model":7}"""),

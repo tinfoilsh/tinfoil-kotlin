@@ -47,6 +47,7 @@ import sh.tinfoil.internal.transport.RecoverableCall
 import sh.tinfoil.internal.transport.SettledBody
 import sh.tinfoil.internal.transport.Urls
 import sh.tinfoil.internal.transport.UserCacheSecret
+import sh.tinfoil.internal.transport.await
 import sh.tinfoil.internal.transport.closeQuietly
 import sh.tinfoil.internal.verification.DocumentFetcher
 import sh.tinfoil.internal.verification.AttestationVerifier
@@ -285,6 +286,7 @@ internal class GatewayRouter private constructor(
      * about. It holds no thread or connection until it fetches.
      */
     private val selections: DocumentFetcher?,
+    private val modelList: ModelList,
     private val open: (ReplicaKey) -> EnclaveConnection,
 ) : AttestedSender {
     // Never cancelled, so that every call that is enqueued is answered.
@@ -437,6 +439,10 @@ internal class GatewayRouter private constructor(
      * Sends [request] sealed to a verified replica of the model that it
      * names, and returns the response with its body still to be read.
      *
+     * A request for the model list is the exception: it is sent to the
+     * gateway as it is, and the gateway's answer is returned as it is; see
+     * [ModelList].
+     *
      * The request is checked and prepared before any network I/O; see
      * [GatewayRequest.prepare]. Then a replica is chosen, as [candidate]
      * describes: the caller's replicas are ranked by the request's cache
@@ -468,6 +474,11 @@ internal class GatewayRouter private constructor(
         // before its body is read or a replica is looked for.
         origin.requireDestinationOf(settled, "the gateway")
         EhbpSealing.checkRequest(settled, cleartext = false)
+        if (ModelList.isRequestedBy(settled)) {
+            val call = modelList.newCall(settled)
+            onCall(call)
+            return call.await()
+        }
         // Reading and scanning a body is work for a background thread.
         val prepared = withContext(Background.dispatcher) { GatewayRequest.prepare(settled, secret.value) }
         checkOpen()
@@ -585,7 +596,7 @@ internal class GatewayRouter private constructor(
     /**
      * Refuses later requests and verifications, ends the requests in flight
      * and a fetch of the gateway's answer in progress, and closes every
-     * replica's connections.
+     * connection.
      */
     fun close() {
         val open = synchronized(lock) {
@@ -599,7 +610,10 @@ internal class GatewayRouter private constructor(
         // background thread; so does what fetches the gateway's answers,
         // since any thread may call this.
         open.forEach { it.connection.close() }
-        selections?.let { Background.run { it.close() } }
+        Background.run {
+            selections?.close()
+            modelList.close()
+        }
     }
 
     val isClosed: Boolean get() = synchronized(lock) { closed }
@@ -882,7 +896,7 @@ internal class GatewayRouter private constructor(
             }
             // Made here, so that closing the client always finds it.
             val selections = if (catalog == null) DocumentFetcher(internals.http) else null
-            return GatewayRouter(base, gatewayPolicy, secret, catalog, selections, open)
+            return GatewayRouter(base, gatewayPolicy, secret, catalog, selections, ModelList(internals.http, Urls.isLoopback(base)), open)
         }
 
         /**

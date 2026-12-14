@@ -162,7 +162,16 @@ public class GatewayHttpClient private constructor(
      * `multipart/form-data` upload; or the header `X-Tinfoil-Model`, which
      * wins over both and which every other request needs. The client copies
      * the name into that header for the gateway. A request that names no
-     * model is refused before anything is looked up for it.
+     * model is refused before anything is looked up for it, but for the
+     * one below.
+     *
+     * **The model list.** A `GET` whose path ends with `/models` asks for
+     * the model list, which the gateway answers itself. It names no model
+     * and has no body to seal, so it is sent to the gateway as it is: no
+     * header is added to it, nothing is sealed, and no replica is selected
+     * or verified. The gateway's response is returned as it is. The list
+     * is not attested, and nothing depends on it: a model that it lists is
+     * verified like any other when a request names it.
      *
      * To find the model, a JSON body is read into memory here, before
      * anything is sent, and so is an upload that has no `X-Tinfoil-Model`

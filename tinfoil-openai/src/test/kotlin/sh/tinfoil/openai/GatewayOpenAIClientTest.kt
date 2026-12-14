@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.future.await
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import okhttp3.mockwebserver.MockResponse
 import sh.tinfoil.AttestationException
 import sh.tinfoil.ConfigurationException
 import sh.tinfoil.ExperimentalTinfoilApi
@@ -206,9 +207,6 @@ class GatewayOpenAIClientTest {
         assertIs<ConfigurationException>(unknown.tinfoilException)
         val moved = assertFailsWith<OpenAIException> { client.openAI.chat().completions().create(params(model = "pinned")) }
         assertIs<AttestationException>(moved.tinfoilException)
-        // A request that names no model, as a listing of models does not.
-        val unnamed = assertFailsWith<OpenAIException> { client.openAI.models().list() }
-        assertIs<ConfigurationException>(unnamed.tinfoilException)
         assertEquals(0, gateway.received.size)
         assertEquals(0, gateway.verifications)
 
@@ -217,6 +215,26 @@ class GatewayOpenAIClientTest {
         assertIs<AttestationException>(untrusted.tinfoilException)
         // One request asks the gateway for three replicas, and no more.
         assertEquals(3, gateway.selections.count { it.model == "a-model" }, "the OpenAI SDK sent the request again")
+    }
+
+    @Test
+    fun theModelListIsTheGatewaysOwnAnswer() = test {
+        gateway.answer = {
+            MockResponse().setHeader("Content-Type", "application/json")
+                .setBody("""{"object":"list","data":[{"id":"a-model","object":"model","created":1,"owned_by":"tinfoil"}]}""")
+        }
+        val client = client()
+
+        assertEquals(listOf("a-model"), client.openAI.models().list().data().map { it.id() })
+
+        // The request names no model, so it goes to the gateway as it is:
+        // nothing is sealed, and no replica is selected or verified.
+        val sent = gateway.received.single().request
+        assertEquals("/v1/models", sent.path)
+        assertEquals("Bearer $KEY", sent.getHeader("Authorization"))
+        assertEquals(null, sent.getHeader("X-Tinfoil-Seal"))
+        assertEquals(1, gateway.server.requestCount)
+        assertEquals(0, gateway.verifications)
     }
 
     @Test

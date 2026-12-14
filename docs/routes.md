@@ -138,7 +138,11 @@ the model's entry, for every credential, and never asks the gateway to
 select one.
 
 A request has to name its model, so the calls of the OpenAI SDK that name
-none, such as listing models, are refused. A JSON body that names `model`, `user_cache_secret` or
+none are refused, but for listing models: a `GET` whose path ends with
+`/models` is sent to the gateway as it is, with nothing sealed, and the
+gateway answers it itself. That list is not attested, and nothing depends on
+it: a model that it lists is verified like any other when a request names
+it. A JSON body that names `model`, `user_cache_secret` or
 `cache_salt` twice, or in another case, such as `Model`, is refused too,
 since a server could read another member than the client did.
 `userCacheSecret` scopes the prompt cache as it does for the other clients,
