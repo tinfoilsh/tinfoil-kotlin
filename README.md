@@ -14,13 +14,13 @@ repository's release tags. An app depends on them like this:
 ```kotlin
 dependencies {
     // The OpenAI clients. It brings `tinfoil` with it.
-    implementation("com.github.tinfoilsh.tinfoil-kotlin:tinfoil-openai:v0.2.1")
+    implementation("com.github.tinfoilsh.tinfoil-kotlin:tinfoil-openai:v0.3.0")
 
     // Or only the verifier and the attested HTTP clients.
-    implementation("com.github.tinfoilsh.tinfoil-kotlin:tinfoil:v0.2.1")
+    implementation("com.github.tinfoilsh.tinfoil-kotlin:tinfoil:v0.3.0")
 
     // Verification reports and attempts built for the app's tests.
-    testImplementation("com.github.tinfoilsh.tinfoil-kotlin:tinfoil-test:v0.2.1")
+    testImplementation("com.github.tinfoilsh.tinfoil-kotlin:tinfoil-test:v0.3.0")
 }
 ```
 
