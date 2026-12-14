@@ -7,7 +7,7 @@ change to it is marked in the release notes.
 
 ## Install
 
-The SDK is two artifacts, with the same version, which
+The SDK is three artifacts, with the same version, which
 [JitPack](https://jitpack.io/#tinfoilsh/tinfoil-kotlin) builds from this
 repository's release tags. An app depends on them like this:
 
@@ -18,6 +18,9 @@ dependencies {
 
     // Or only the verifier and the attested HTTP clients.
     implementation("com.github.tinfoilsh.tinfoil-kotlin:tinfoil:v0.2.1")
+
+    // Verification reports and attempts built for the app's tests.
+    testImplementation("com.github.tinfoilsh.tinfoil-kotlin:tinfoil-test:v0.2.1")
 }
 ```
 
@@ -31,6 +34,11 @@ dependencies {
   in the package `sh.tinfoil`. Use it alone when the app makes its own HTTP
   requests, or brings another API client that takes an OkHttp
   `Call.Factory`: it has no dependency on the OpenAI SDK.
+- `tinfoil-test` is for an app's tests only: `TestVerifications`, in the
+  package `sh.tinfoil.test`, builds the verification reports and attempts
+  that a client reports, such as one rejected at a given layer, so that a
+  test can check what the app shows of them; see
+  [Testing what an app shows](docs/verification.md#testing-what-an-app-shows).
 
 Both need Android 10 (API level 29) or later, the first version whose TLS
 stack has TLS 1.3, which connections that are pinned to an enclave's
