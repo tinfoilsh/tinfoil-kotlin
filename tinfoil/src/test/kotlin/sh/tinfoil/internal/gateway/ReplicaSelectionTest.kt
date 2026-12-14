@@ -5,7 +5,9 @@ package sh.tinfoil.internal.gateway
 import kotlinx.coroutines.runBlocking
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.RecordedRequest
 import sh.tinfoil.CatalogEntry
 import sh.tinfoil.ConfigurationException
 import sh.tinfoil.ExperimentalTinfoilApi
@@ -16,6 +18,7 @@ import sh.tinfoil.internal.transport.HttpSettings
 import sh.tinfoil.internal.verification.DocumentFetcher
 import sh.tinfoil.testing.TestAuthority
 import sh.tinfoil.testing.httpsServer
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -115,6 +118,44 @@ class ReplicaSelectionTest {
             assertFalse(error.message!!.contains("Bearer key"), what)
         }
         assertEquals(unusable.size, server.requestCount, "a redirect is not followed")
+    }
+
+    @Test
+    fun aRedirectOfTheRequestIsANetworkErrorAndNothingIsSentToItsTarget() {
+        httpsServer(authority.issue()).use { elsewhere ->
+            // Whatever is asked of the other origin, or of the gateway at
+            // another path, would be answered with a replica.
+            elsewhere.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = answer()
+            }
+            val redirect = AtomicReference(MockResponse())
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse =
+                    if (request.requestUrl!!.encodedPath == "/replica-attestation") redirect.get() else answer()
+            }
+            val targets = listOf(
+                "https://localhost:${elsewhere.port}/replica-attestation?nonce=$hex",
+                "https://localhost:${elsewhere.port}/",
+                "/elsewhere",
+                gateway("/elsewhere").toString(),
+                "/replica-attestation?nonce=$hex&again",
+            )
+            for (status in listOf(301, 302, 303, 307, 308)) {
+                for (target in targets) {
+                    redirect.set(MockResponse().setResponseCode(status).setHeader("Location", target))
+                    val before = server.requestCount
+                    assertFailsWith<NetworkException>("$status to $target") { select() }
+                    assertEquals(1, server.requestCount - before, "$status to $target")
+                }
+            }
+            assertEquals(0, elsewhere.requestCount)
+
+            // A redirect that names no target is no answer either.
+            for (status in listOf(300, 302, 304)) {
+                redirect.set(MockResponse().setResponseCode(status))
+                assertFailsWith<NetworkException>("$status") { select() }
+            }
+        }
     }
 
     @Test
