@@ -27,5 +27,7 @@ dependencyResolutionManagement {
 rootProject.name = "tinfoil-kt"
 // tinfoil is the verifier and the attested HTTP clients; tinfoil-openai puts
 // the OpenAI SDK over them, and is the only module that depends on it.
+// tinfoil-test builds tinfoil's verification reports for apps' tests.
 include(":tinfoil")
 include(":tinfoil-openai")
+include(":tinfoil-test")
