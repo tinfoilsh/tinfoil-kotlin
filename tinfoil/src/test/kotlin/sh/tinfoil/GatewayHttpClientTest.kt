@@ -20,13 +20,18 @@ import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.mockwebserver.MockResponse
+import okio.Buffer
 import okio.BufferedSink
+import okio.buffer
+import okio.sink
+import okio.source
 import sh.tinfoil.internal.gateway.CachePrefix
 import sh.tinfoil.internal.gateway.GatewayPolicy
 import sh.tinfoil.internal.gateway.GatewayRouter
 import sh.tinfoil.internal.gateway.ReplicaSelection
 import sh.tinfoil.testing.ENCLAVE_URL_HEADER
 import sh.tinfoil.testing.FakeVerifier
+import sh.tinfoil.testing.RawTlsServer
 import sh.tinfoil.testing.TestGateway
 import sh.tinfoil.testing.awaitUntil
 import sh.tinfoil.testing.facts
@@ -1848,6 +1853,126 @@ class GatewayHttpClientTest {
         assertEquals(gateway.key("a.example").publicKey, client.replicas().single().lastAttempt.facts?.hpkePublicKey)
     }
 
+    /**
+     * A body that writes itself a piece at a time, calls [betweenPieces]
+     * after each piece but the last, and counts what each writing of it has
+     * written.
+     */
+    private class PiecewiseBody(private val betweenPieces: () -> Unit) : RequestBody() {
+        /** How many bytes each writing wrote, in order. */
+        val written = CopyOnWriteArrayList<AtomicInteger>()
+
+        val bytes: ByteArray = ByteArray(PIECES * PIECE_BYTES) { (it / PIECE_BYTES).toByte() }
+
+        override fun contentType(): MediaType = "application/octet-stream".toMediaType()
+
+        override fun contentLength(): Long = bytes.size.toLong()
+
+        override fun writeTo(sink: BufferedSink) {
+            val count = AtomicInteger().also { written += it }
+            for (piece in 0 until PIECES) {
+                if (piece > 0) {
+                    betweenPieces()
+                }
+                sink.write(bytes, piece * PIECE_BYTES, PIECE_BYTES)
+                sink.flush()
+                count.addAndGet(PIECE_BYTES)
+            }
+        }
+
+        companion object {
+            const val PIECES = 12
+            const val PIECE_BYTES = 16 * 1024
+        }
+    }
+
+    /**
+     * A gateway that answers a request that is sealed to `first.example`
+     * as soon as it has read the request's headers, that it routed the
+     * request to `second.example`, and gives the connection up a moment
+     * later without reading the body. It selects `first.example`, relays
+     * the document of `second.example`, and adds the body of a request that
+     * is sealed to that replica, as the replica opens it, to [delivered].
+     * [sealedRequests] gets the headers of each sealed request.
+     */
+    private fun answeringEarly(sealedRequests: MutableList<Map<String, String>>, delivered: MutableList<ByteArray>): RawTlsServer =
+        RawTlsServer(gateway.authority.issue()) { socket ->
+            val source = socket.inputStream.source().buffer()
+            val sink = socket.outputStream.sink().buffer()
+            val target = source.readUtf8LineStrict().split(' ')[1]
+            val headers = HashMap<String, String>()
+            while (true) {
+                val line = source.readUtf8LineStrict()
+                if (line.isEmpty()) {
+                    break
+                }
+                headers[line.substringBefore(':').lowercase()] = line.substringAfter(':').trim()
+            }
+            fun answer(status: String, body: ByteArray, vararg fields: Pair<String, String>) {
+                sink.writeUtf8("HTTP/1.1 $status\r\nConnection: close\r\nContent-Length: ${body.size}\r\n")
+                fields.forEach { (name, value) -> sink.writeUtf8("$name: $value\r\n") }
+                sink.writeUtf8("\r\n").write(body).flush()
+            }
+            when {
+                target.startsWith("/replica-attestation") ->
+                    answer("200 OK", "first.example".toByteArray(), "X-Tinfoil-Seal" to "first.example", "X-Tinfoil-Repo" to "tinfoilsh/m")
+                target.startsWith("/.well-known/tinfoil-attestation") -> answer("200 OK", "second.example".toByteArray())
+                headers.getValue("x-tinfoil-seal") == "first.example" -> {
+                    sealedRequests += headers
+                    answer("412 Precondition Failed", ByteArray(0), "X-Tinfoil-Seal" to "second.example")
+                    Thread.sleep(GIVE_UP_MILLIS)
+                }
+                else -> {
+                    sealedRequests += headers
+                    val sealed = Buffer()
+                    while (true) {
+                        val size = source.readUtf8LineStrict().toLong(16)
+                        if (size == 0L) {
+                            break
+                        }
+                        source.readFully(sealed, size)
+                        source.readUtf8LineStrict()
+                    }
+                    val opened = gateway.key("second.example").open(headers.getValue("ehbp-encapsulated-key"), sealed.readByteArray())
+                    delivered += opened.plaintext
+                    val response = opened.respond()
+                    answer("200 OK", response.frame("ok"), "Ehbp-Response-Nonce" to response.nonce)
+                }
+            }
+        }
+
+    @Test
+    fun aRouteThatArrivesWhileTheBodyIsBeingSentIsFollowedAsOneThatArrivesAfterIt() = test {
+        val sealedRequests = CopyOnWriteArrayList<Map<String, String>>()
+        val delivered = CopyOnWriteArrayList<ByteArray>()
+        answeringEarly(sealedRequests, delivered).use { early ->
+            val client = gateway.client(baseUrl = "https://localhost:${early.port}/")
+            // The body goes on slowly until the gateway has given up the
+            // second connection that it was sent, which carries the request
+            // that is sealed to the first replica.
+            val body = PiecewiseBody {
+                val waitUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(PIECE_WAIT_MILLIS)
+                while (early.finished.get() < 2 && System.nanoTime() < waitUntil) {
+                    Thread.sleep(1)
+                }
+            }
+            val request = Request.Builder().url(client.baseUrl.resolve("v1/audio/transcriptions")!!)
+                .header("X-Tinfoil-Model", "m").post(body).build()
+
+            client.execute(request).use { response ->
+                assertEquals(200, response.code)
+                assertEquals("ok", response.body!!.string())
+            }
+
+            assertEquals(listOf("first.example", "second.example"), sealedRequests.map { it["x-tinfoil-seal"] })
+            assertEquals(listOf(null, null), sealedRequests.map { it["expect"] }, "the client asks for no leave to send a body")
+            assertTrue(delivered.single().contentEquals(body.bytes), "the replica that the gateway named receives the whole body")
+            assertEquals(2, body.written.size)
+            assertTrue(body.written[0].get() < body.bytes.size, "the first body was sent to its end after the gateway had answered")
+            assertEquals(body.bytes.size, body.written[1].get())
+        }
+    }
+
     // Lifecycle.
 
     @Test
@@ -1991,6 +2116,12 @@ class GatewayHttpClientTest {
 
     private companion object {
         const val API_KEY = "test-api-key"
+
+        /** How long a gateway that answered early keeps the connection before it gives it up. */
+        const val GIVE_UP_MILLIS = 50L
+
+        /** The longest that a body waits, between two pieces, for the gateway to give its connection up. */
+        const val PIECE_WAIT_MILLIS = 1_000L
         const val NOT_SERVED = "is not pinned and has no valid bare tinfoil-inference/ project with replicas in the gateway catalog"
         const val PROMPT = "a-prompt-that-must-not-be-seen-on-the-wire"
         const val SPEC_BODY = """{"model":"test-model","prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"}]}"""
