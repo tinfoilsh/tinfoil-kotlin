@@ -296,7 +296,8 @@ public class GatewayOptions internal constructor() {
     /**
      * The prompt-cache scope of the client's requests; see
      * [GatewayHttpClient.execute]. Requests with the same secret, under the
-     * same API key, share cached prompt prefixes. A non-empty
+     * same API key or under access tokens of one subject, share cached
+     * prompt prefixes. A non-empty
      * `user_cache_secret` string in a request's body is used in its place,
      * so a server can give each of its users a cache of their own. Null
      * selects a random secret that is generated once in each process,

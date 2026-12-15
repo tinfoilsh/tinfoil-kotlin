@@ -207,7 +207,10 @@ public class GatewayHttpClient private constructor(
      * member `user_cache_secret` is removed from the body, and `cache_salt`
      * is set to a salt that is derived on this device from that secret, or
      * from the client's when the body has none or an empty one, and from
-     * the request's bearer token. On those requests no secret leaves the
+     * the request's bearer credential, or from its subject if it is an
+     * access token, a JSON Web Token of the type `at+jwt`: the subject is
+     * read without verifying the token, so that a renewed token keeps the
+     * cache of the one before it. On those requests no secret leaves the
      * device. The header `X-Tinfoil-Cache-Prefix`, which the gateway reads
      * to keep a conversation on one replica, is set to a keyed hash of what
      * Tinfoil's router keys a request on: the body's `prompt_cache_key`,

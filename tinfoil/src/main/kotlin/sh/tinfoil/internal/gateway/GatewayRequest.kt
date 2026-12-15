@@ -61,6 +61,17 @@ internal object GatewayRequest {
     private const val HMAC = "HmacSHA256"
     private const val HASH_BYTES = 32
 
+    // An access token: how its parts are written, the members that are read
+    // of them, and the type that its header names, with or without the
+    // prefix of a media type.
+    private const val TOKEN_SEPARATOR = '.'
+    private const val TOKEN_PARTS = 3
+    private const val BASE64_PADDING = '='
+    private const val TOKEN_TYPE_MEMBER = "typ"
+    private const val TOKEN_SUBJECT_MEMBER = "sub"
+    private const val ACCESS_TOKEN_TYPE = "at+jwt"
+    private const val MEDIA_TYPE_PREFIX = "application/"
+
     // The members that are read, by their place in the arrays of a scan.
     private const val MODEL = 0
     private const val SECRET = 1
@@ -366,26 +377,73 @@ internal object GatewayRequest {
     ) {
         internal companion object {
             /**
-             * The scope for [secret], the API key in [authorization] and
+             * The scope for [secret], the credential in [authorization] and
              * [prefixInput], what the request's prefix covers, which is
              * null for a request that has no prefix.
              *
-             * The salt is HKDF-SHA-256 of the secret, salted with the API
-             * key, so that neither can be worked out from it and each API
-             * key has caches of its own. The prefix is an HMAC-SHA-256 of
+             * The salt is HKDF-SHA-256 of the secret, salted with the
+             * [identity], so that neither can be worked out from it and each
+             * one has caches of its own. The prefix is an HMAC-SHA-256 of
              * [prefixInput] under a second key that is derived the same
              * way, so that the gateway, which sees it, learns only whether
              * two requests of one user start alike.
              */
             fun derive(secret: String, authorization: String, prefixInput: ByteArray?): CacheScope {
                 val key = secret.toByteArray(Charsets.UTF_8)
-                val apiKey = bearerCredential(authorization).toByteArray(Charsets.UTF_8)
-                val salt = Base64.getUrlEncoder().withoutPadding().encodeToString(hkdf(key, apiKey, CACHE_SALT_DOMAIN))
+                val identity = identity(bearerCredential(authorization)).toByteArray(Charsets.UTF_8)
+                val salt = Base64.getUrlEncoder().withoutPadding().encodeToString(hkdf(key, identity, CACHE_SALT_DOMAIN))
                 val prefix = prefixInput?.let { input ->
-                    hmac(hkdf(key, apiKey, CACHE_ROUTE_DOMAIN), input).joinToString("") { "%02x".format(it) }
+                    hmac(hkdf(key, identity, CACHE_ROUTE_DOMAIN), input).joinToString("") { "%02x".format(it) }
                 }
                 return CacheScope("\"$salt\"".toByteArray(Charsets.US_ASCII), prefix.orEmpty())
             }
+
+            /**
+             * Whom the cache of a request with [credential] is scoped to:
+             * the subject of an access token, so that a renewed token keeps
+             * the cache of the one before it, and the credential itself
+             * otherwise.
+             *
+             * An access token is three parts that dots separate, each in
+             * base64url without padding: a JSON object whose `typ` is
+             * `at+jwt`, in any case and with or without `application/`
+             * before it; a JSON object whose `sub` is a string that is not
+             * empty, the subject; and at least one byte. Nothing in the
+             * token is verified, and the subject authorizes nothing: the
+             * replica verifies the token before it serves the request.
+             */
+            private fun identity(credential: String): String {
+                val parts = credential.split(TOKEN_SEPARATOR)
+                if (parts.size != TOKEN_PARTS) {
+                    return credential
+                }
+                val (header, payload, signature) = parts
+                val type = tokenMember(header, TOKEN_TYPE_MEMBER)?.lowercase()?.removePrefix(MEDIA_TYPE_PREFIX)
+                if (type != ACCESS_TOKEN_TYPE || unpadded(signature).isEmpty()) {
+                    return credential
+                }
+                return tokenMember(payload, TOKEN_SUBJECT_MEMBER)?.ifEmpty { null } ?: credential
+            }
+
+            /**
+             * The string that is the member [name] of the JSON object that
+             * [part] encodes, or null if [part] encodes no JSON object or
+             * the object has no such string.
+             */
+            private fun tokenMember(part: String, name: String): String? {
+                val text = unpadded(part)
+                val member = JsonObjectText.scan(text, name)?.takeIf { it.occurrences > 0 } ?: return null
+                return JsonObjectText.string(text, member.valueStart, member.valueEnd)
+            }
+
+            /** The bytes that [part] encodes in base64url without padding, and none if it is not that. */
+            private fun unpadded(part: String): ByteArray =
+                try {
+                    // The decoder would accept padding.
+                    if (BASE64_PADDING in part) EMPTY else Base64.getUrlDecoder().decode(part)
+                } catch (_: IllegalArgumentException) {
+                    EMPTY
+                }
 
             /**
              * The credential of a `Bearer` authorization, whose scheme is

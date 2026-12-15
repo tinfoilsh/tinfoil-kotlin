@@ -18,6 +18,9 @@ import sh.tinfoil.internal.transport.JsonObjectText
 import sh.tinfoil.internal.transport.UserCacheSecret
 import sh.tinfoil.testing.containsText
 import java.net.ProtocolException
+import java.util.Base64
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -62,6 +65,30 @@ class GatewayRequestTest {
         (Json.parseToJsonElement(text()).jsonObject[GatewayRequest.CACHE_SALT_FIELD] as? JsonPrimitive)?.content
 
     private fun PreparedRequest.prefixHeader(): String? = request.header(GatewayRequest.CACHE_PREFIX_HEADER)
+
+    /** A token of [header] and [payload], each in base64url without padding, and a third part that is taken as it is. */
+    private fun token(header: String = TOKEN_HEADER, payload: String = TOKEN_PAYLOAD, signature: String = TOKEN_SIGNATURE): String {
+        val encoder = Base64.getUrlEncoder().withoutPadding()
+        return encoder.encodeToString(header.toByteArray()) + "." + encoder.encodeToString(payload.toByteArray()) + "." + signature
+    }
+
+    private fun hmac(key: ByteArray, data: ByteArray): ByteArray =
+        Mac.getInstance("HmacSHA256").apply { init(SecretKeySpec(key, "HmacSHA256")) }.doFinal(data)
+
+    /**
+     * The salt and the prefix of [SPEC_BODY] for [identity], worked out
+     * here: the two keys that HKDF derives from the secret, salted with
+     * [identity], and the HMAC of [SPEC_INPUT] under the second.
+     */
+    private fun scopeOf(identity: String): Pair<String?, String?> {
+        fun derived(domain: String) = hmac(hmac(identity.toByteArray(), SECRET.toByteArray()), domain.toByteArray() + 1.toByte())
+        val salt = Base64.getUrlEncoder().withoutPadding().encodeToString(derived("tinfoil/client-cache-salt/v2"))
+        return salt to hmac(derived("tinfoil/client-cache-route/v3"), SPEC_INPUT).joinToString("") { "%02x".format(it) }
+    }
+
+    /** The salt and the prefix that [SPEC_BODY] is sent with under [credential]. */
+    private fun scopeUnder(credential: String): Pair<String?, String?> =
+        prepare(SPEC_BODY, authorization = "Bearer $credential").let { it.salt() to it.prefixHeader() }
 
     private fun assertRefused(message: String, block: () -> Unit) {
         val error = assertFailsWith<ConfigurationException>(message) { block() }
@@ -127,6 +154,57 @@ class GatewayRequestTest {
         assertEquals("a b", credential("Bearer a b"))
         for (authorization in listOf("", "Basic test-api-key", "Bearertest-api-key", "Bearer", " Bearer ", "Token x")) {
             assertEquals("", credential(authorization), authorization)
+        }
+    }
+
+    @Test
+    fun anAccessTokenScopesTheCacheOfItsSubject() {
+        assertEquals(SPEC_SALT to SPEC_PREFIX, scopeOf("test-api-key"), "the derivation that this test repeats is the client's")
+        val tokens = mapOf(
+            "the type at+jwt" to SPEC_TOKEN,
+            "the type application/AT+JWT, other claims and another signature" to SPEC_RENEWED_TOKEN,
+            "another signature alone" to token(signature = "YW5vdGhlcg"),
+            "a header that names the type alone" to token(header = TYPE_ALONE),
+            "a subject that is written with an escape" to token(payload = """{"sub":"test\u002dapi-key"}"""),
+        )
+        for ((what, token) in tokens) {
+            assertEquals(SPEC_SALT to SPEC_PREFIX, scopeUnder(token), what)
+        }
+        // Another subject has the scope of an API key that is spelled as
+        // it is, and a subject is taken as the bytes of its characters.
+        assertEquals(scopeUnder("other-api-key"), scopeUnder(token(payload = """{"sub":"other-api-key"}""")))
+        assertEquals(scopeOf("other-api-key"), scopeUnder("other-api-key"))
+        for (payload in listOf("{\"sub\":\"caf\u00e9\"}", """{"sub":"caf\u00e9"}""")) {
+            assertEquals(scopeOf("caf\u00e9"), scopeUnder(token(payload = payload)), payload)
+        }
+    }
+
+    @Test
+    fun aCredentialThatIsNoAccessTokenScopesItsOwnCache() {
+        val typedJwt = "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0LWFwaS1rZXkifQ.c2lnbmF0dXJl"
+        assertEquals("wS6mF4GzU9UiBmthT1fFGDhL0PAgBaPW2pGIs1BID9k", scopeUnder(typedJwt).first)
+        val paddedHeader = Base64.getUrlEncoder().encodeToString(TYPE_ALONE.toByteArray())
+        assertTrue(paddedHeader.endsWith("="), paddedHeader)
+        val credentials = mapOf(
+            "a type that is not at+jwt" to typedJwt,
+            "an empty third part" to token(signature = ""),
+            "a third part that is not base64url" to token(signature = "$TOKEN_SIGNATURE*"),
+            "a padded third part" to token(signature = "c2k="),
+            "a padded header" to paddedHeader + "." + token().substringAfter('.'),
+            "an empty header" to "." + token().substringAfter('.'),
+            "two parts" to token(signature = "").removeSuffix("."),
+            "four parts" to token(signature = "$TOKEN_SIGNATURE.$TOKEN_SIGNATURE"),
+            "a header that is not JSON" to token(header = "not JSON"),
+            "a header without a type" to token(header = """{"alg":"ES256"}"""),
+            "a type under another name" to token(header = """{"TYP":"at+jwt"}"""),
+            "a type that is not a string" to token(header = """{"typ":["at+jwt"]}"""),
+            "a payload without a subject" to token(payload = """{"exp":1}"""),
+            "an empty subject" to token(payload = """{"sub":""}"""),
+            "a subject that is not a string" to token(payload = """{"sub":7}"""),
+            "a payload that is not an object" to token(payload = """["sub"]"""),
+        )
+        for ((what, credential) in credentials) {
+            assertEquals(scopeOf(credential), scopeUnder(credential), what)
         }
     }
 
@@ -725,6 +803,29 @@ class GatewayRequestTest {
         const val SPEC_BODY = """{"model":"test-model","prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"}]}"""
         const val SPEC_SALT = "DpKycpNLBpMrAyjpNCVBx66rSpZVwsZJPz5Ty66bBy8"
         const val SPEC_PREFIX = "bb740d0959bbedefd64313c549e35475238b35a15920b0e05745a5e7a1895ec0"
+
+        /**
+         * What the prefix of [SPEC_BODY] covers: its cache key, no tools,
+         * no system message and its user message, each behind its length
+         * in four bytes.
+         */
+        val SPEC_INPUT = "\u0000\u0000\u0000\u0004spec".toByteArray() + ByteArray(8) +
+            "\u0000\u0000\u0000\u0009\u0000\u0000\u0000\u0005hello".toByteArray()
+
+        // Two access tokens of the subject test-api-key: the second names
+        // its type as application/AT+JWT, and has other claims and another
+        // signature.
+        const val SPEC_TOKEN = "eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCJ9.eyJzdWIiOiJ0ZXN0LWFwaS1rZXkiLCJleHAiOjF9.c2lnbmF0dXJl"
+        const val SPEC_RENEWED_TOKEN =
+            "eyJhbGciOiJFUzI1NiIsInR5cCI6ImFwcGxpY2F0aW9uL0FUK0pXVCJ9.eyJleHAiOjIsInN1YiI6InRlc3QtYXBpLWtleSJ9.YW5vdGhlciBzaWduYXR1cmU"
+
+        // The parts of an access token of that subject.
+        const val TOKEN_HEADER = """{"alg":"ES256","typ":"at+jwt"}"""
+        const val TOKEN_PAYLOAD = """{"sub":"test-api-key"}"""
+        const val TOKEN_SIGNATURE = "c2lnbmF0dXJl"
+
+        /** A header whose text in base64url does not fill its last group, so that it can be padded. */
+        const val TYPE_ALONE = """{"typ":"at+jwt"}"""
         val JSON = "application/json".toMediaType()
     }
 }

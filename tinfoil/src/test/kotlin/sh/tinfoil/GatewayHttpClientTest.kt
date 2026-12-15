@@ -723,6 +723,28 @@ class GatewayHttpClientTest {
     }
 
     @Test
+    fun accessTokensOfOneSubjectShareACacheScopeAndNothingElse() = test {
+        gateway.serve("test-model" to ("tinfoilsh/m" to listOf("a.example")))
+        val client = gateway.client()
+        val authorizations = listOf(SPEC_TOKEN, SPEC_RENEWED_TOKEN).map { "Bearer $it" }
+
+        for (authorization in authorizations) {
+            client.execute(client.post(SPEC_BODY, authorization = authorization)).close()
+        }
+
+        // Each request goes on under its own token, with the salt and the
+        // prefix of the subject.
+        assertEquals(authorizations, gateway.received.map { it.request.getHeader("Authorization") })
+        for (received in gateway.received) {
+            assertTrue(received.text!!.contains("\"cache_salt\":\"$SPEC_SALT\""), received.text)
+            assertEquals(SPEC_PREFIX, received.request.getHeader("X-Tinfoil-Cache-Prefix"))
+        }
+        // A renewed token is another caller: the gateway is asked for a
+        // replica for it, with the token itself.
+        assertEquals(authorizations, gateway.selections.map { it.authorization })
+    }
+
+    @Test
     fun aSecretInTheBodyScopesItsRequestAndIsNotSentEither() = test {
         gateway.serve("test-model" to ("tinfoilsh/m" to listOf("a.example")))
         val client = gateway.client(userCacheSecret = "client-secret-0123456789")
@@ -2256,6 +2278,12 @@ class GatewayHttpClientTest {
         const val SPEC_BODY = """{"model":"test-model","prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"}]}"""
         const val SPEC_SALT = "DpKycpNLBpMrAyjpNCVBx66rSpZVwsZJPz5Ty66bBy8"
         const val SPEC_PREFIX = "bb740d0959bbedefd64313c549e35475238b35a15920b0e05745a5e7a1895ec0"
+
+        // An access token of the subject test-api-key, and the same token
+        // renewed: it has other claims and another signature.
+        const val SPEC_TOKEN = "eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCJ9.eyJzdWIiOiJ0ZXN0LWFwaS1rZXkiLCJleHAiOjF9.c2lnbmF0dXJl"
+        const val SPEC_RENEWED_TOKEN =
+            "eyJhbGciOiJFUzI1NiIsInR5cCI6ImFwcGxpY2F0aW9uL0FUK0pXVCJ9.eyJleHAiOjIsInN1YiI6InRlc3QtYXBpLWtleSJ9.YW5vdGhlciBzaWduYXR1cmU"
         val JSON = "application/json".toMediaType()
     }
 }
