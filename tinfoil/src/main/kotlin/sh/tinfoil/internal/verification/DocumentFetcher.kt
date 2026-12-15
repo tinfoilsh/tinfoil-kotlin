@@ -8,6 +8,7 @@ import okhttp3.Headers
 import okhttp3.CookieJar
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import okio.Buffer
@@ -44,6 +45,11 @@ internal class DocumentFetcher(
     private val maxBodyBytes: Long = MAX_BODY_BYTES,
     /** The statuses whose bodies are returned; any other fails the fetch. */
     private val accepted: IntRange = SUCCESS,
+    /**
+     * The statuses of an error whose answers are returned as well, for the
+     * one that fetches to tell from the others by their status.
+     */
+    private val returned: IntRange = IntRange.EMPTY,
 ) {
     private val client: OkHttpClient = OkHttpClient.Builder()
         // Cleartext only for a start URL that [fetch] lets through: a relay
@@ -73,8 +79,8 @@ internal class DocumentFetcher(
 
     /**
      * The body of a GET of [url], as [fetch] returns it, together with the
-     * headers of the response that it came from, the last of any
-     * redirects.
+     * headers and the status line of the response that it came from, the
+     * last of any redirects.
      *
      * [requestHeaders] are sent with the request, besides those that
      * identify the SDK. They may name the caller, so a fetch with them goes
@@ -109,8 +115,12 @@ internal class DocumentFetcher(
         client.dispatcher.executorService.shutdown()
     }
 
-    /** A response's body, and its headers. */
-    class Fetched(val body: ByteArray, val headers: Headers)
+    /** A response's body, its headers and its status line. */
+    class Fetched(val body: ByteArray, val headers: Headers, val status: Int, val message: String, val protocol: Protocol)
+
+    /** The failure of a GET of [url] that a server answered with [status]. */
+    fun failed(url: HttpUrl, status: Int): NetworkException =
+        NetworkException("GET ${describe(url)}: HTTP $status", status = status)
 
     private suspend fun follow(client: OkHttpClient, start: HttpUrl, requestHeaders: Headers?): Fetched {
         var url = start
@@ -130,7 +140,7 @@ internal class DocumentFetcher(
                 throw NetworkException("GET ${describe(url)}: ${e.message ?: e.javaClass.simpleName}", cause = e)
             }
             when (step) {
-                is Step.Body -> return Fetched(step.bytes, step.headers)
+                is Step.Body -> return step.fetched
                 is Step.Redirect -> {
                     if (requestHeaders != null) {
                         throw NetworkException("GET ${describe(start)}: refusing a redirect of a request that carries the caller's headers")
@@ -155,8 +165,8 @@ internal class DocumentFetcher(
             }
             return Step.Redirect(target)
         }
-        if (response.code !in accepted) {
-            throw NetworkException("GET ${describe(url)}: HTTP ${response.code}", status = response.code)
+        if (response.code !in accepted && response.code !in returned) {
+            throw failed(url, response.code)
         }
         val source = response.body?.source()
             ?: throw NetworkException("GET ${describe(url)}: the response has no body")
@@ -165,7 +175,7 @@ internal class DocumentFetcher(
         // from one that is too large.
         while (body.size <= maxBodyBytes) {
             if (source.read(body, minOf(READ_SIZE, maxBodyBytes + 1 - body.size)) == -1L) {
-                return Step.Body(body.readByteArray(), response.headers)
+                return Step.Body(Fetched(body.readByteArray(), response.headers, response.code, response.message, response.protocol))
             }
         }
         throw NetworkException("GET ${describe(url)}: the response exceeds $maxBodyBytes bytes")
@@ -175,7 +185,7 @@ internal class DocumentFetcher(
     private fun describe(url: HttpUrl): String = "${url.scheme}://${url.host}:${url.port}${url.encodedPath}"
 
     private sealed interface Step {
-        class Body(val bytes: ByteArray, val headers: Headers) : Step
+        class Body(val fetched: Fetched) : Step
 
         class Redirect(val target: HttpUrl) : Step
     }

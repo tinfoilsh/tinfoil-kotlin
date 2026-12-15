@@ -54,7 +54,10 @@ import java.io.IOException
  * a pin is served only from the `tinfoil-inference` config registry project
  * that the gateway, or the catalog, names for it, which its replicas are
  * verified against. A request for any other model fails with a
- * [ConfigurationException] before anything is sealed.
+ * [ConfigurationException] before anything is sealed. A model that the
+ * gateway refuses to select a replica for, such as one that it does not
+ * serve, is another matter: the gateway's answer is then the request's
+ * response, as [execute] describes.
  *
  * Send requests with [execute], or hand the client, which is an OkHttp
  * [Call.Factory], to a library that is built on OkHttp.
@@ -255,7 +258,12 @@ public class GatewayHttpClient private constructor(
      *
      * A response without a body of its own to seal is not authenticated:
      * an error status that the gateway answers by itself is returned as it
-     * is.
+     * is. So is the gateway's refusal to select a replica for the request,
+     * such as a `404` for a model that it does not serve or a `503` for one
+     * without a healthy replica: its answer is the request's response, with
+     * its status, headers and body, and nothing is verified or sealed. If a
+     * replica that it selected for the request failed verification before,
+     * the request fails with that failure instead.
      *
      * @throws ConfigurationException for a request that is refused, a
      *   model that the client does not serve, and a closed client.

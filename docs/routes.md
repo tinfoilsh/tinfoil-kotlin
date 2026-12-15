@@ -105,6 +105,15 @@ name that project for the model, or the request fails with an
 `AttestationException` before any document is verified. A model without a
 pin, and a pin without a policy of its own, take the client's `policy`.
 
+When the gateway refuses to select a replica for a request, for example with
+a `404` for a model that it does not serve or a `503` for one without a
+healthy replica, its answer is the request's response, as its refusal of a
+sealed request is: nothing is verified or sealed, and no enclave
+authenticates the answer. The OpenAI client reports it as an API error, such
+as a `NotFoundException`. `ensureVerified` and `reverify`, which have no
+response, throw a `ConfigurationException` for a `404` and a
+`NetworkException` for any other error status.
+
 A pin may instead name a repository, `ModelPin("tinfoilsh/name[@tag][@sha256:digest]")`,
 which is deprecated: a repository pin matches only v2 collateral, Tinfoil's
 model enclaves attest through `tinfoil-inference` projects, and repository

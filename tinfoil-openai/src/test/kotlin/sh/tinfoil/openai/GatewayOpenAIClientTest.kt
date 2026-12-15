@@ -6,6 +6,7 @@ package sh.tinfoil.openai
 
 import com.openai.core.ClientOptions
 import com.openai.core.JsonValue
+import com.openai.errors.NotFoundException
 import com.openai.errors.OpenAIException
 import com.openai.models.chat.completions.ChatCompletionChunk
 import com.openai.models.audio.transcriptions.TranscriptionCreateParams
@@ -31,6 +32,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
@@ -198,6 +200,7 @@ class GatewayOpenAIClientTest {
         gateway.serve(
             "a-model" to ("tinfoilsh/a-model" to listOf("a.example", "b.example", "c.example", "d.example")),
             "pinned" to ("tinfoilsh/other" to listOf("a.example")),
+            "unknown" to ("acme/unknown" to listOf("a.example")),
         )
         val client = client(
             modelPins = mapOf("a-model" to ModelPin("tinfoilsh/a-model"), "pinned" to ModelPin("tinfoilsh/pinned")),
@@ -215,6 +218,24 @@ class GatewayOpenAIClientTest {
         assertIs<AttestationException>(untrusted.tinfoilException)
         // One request asks the gateway for three replicas, and no more.
         assertEquals(3, gateway.selections.count { it.model == "a-model" }, "the OpenAI SDK sent the request again")
+    }
+
+    @Test
+    fun theGatewaysRefusalToSelectAReplicaIsAnApiErrorAndNotAFailureOfThisSdk() = test {
+        // The gateway does not serve the model, and says so by itself.
+        gateway.selection = {
+            MockResponse().setResponseCode(404).setHeader("Content-Type", "application/json")
+                .setBody("""{"error":{"message":"model not found","type":"invalid_request_error","code":"model_not_found"}}""")
+        }
+        val client = client()
+
+        val error = assertFailsWith<NotFoundException> { client.openAI.chat().completions().create(params()) }
+
+        assertEquals(404, error.statusCode())
+        assertNull(error.tinfoilException)
+        assertEquals(1, gateway.selections.size, "the OpenAI SDK sent the request again")
+        assertEquals(0, gateway.verifications)
+        assertEquals(0, gateway.received.size)
     }
 
     @Test

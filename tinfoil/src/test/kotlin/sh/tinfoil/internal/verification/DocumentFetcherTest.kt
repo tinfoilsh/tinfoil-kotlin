@@ -175,6 +175,33 @@ class DocumentFetcherTest {
     }
 
     @Test
+    fun anErrorAnswerIsReturnedOnlyByAFetcherThatIsMadeToReturnIt() = runBlocking<Unit> {
+        val returning = DocumentFetcher(HttpSettings(authority.trust), maxBodyBytes = 1000, returned = 400..599)
+        try {
+            server.enqueue(MockResponse().setResponseCode(503).setHeader("Retry-After", "7").setBody("later"))
+            val fetched = returning.fetchWithHeaders(server.https())
+            assertEquals(503, fetched.status)
+            assertEquals("7", fetched.headers["Retry-After"])
+            assertEquals("later", fetched.body.decodeToString())
+            server.enqueue(MockResponse().setBody("document"))
+            assertEquals(200, returning.fetchWithHeaders(server.https()).status)
+
+            // Within the same cap, and no other status with it.
+            server.enqueue(MockResponse().setResponseCode(503).setBody("x".repeat(1001)))
+            assertTrue(assertFailsWith<NetworkException> { returning.fetch(server.https()) }.detail.contains("exceeds 1000 bytes"))
+            server.enqueue(MockResponse().setResponseCode(304))
+            assertEquals(304, assertFailsWith<NetworkException> { returning.fetch(server.https()) }.status)
+        } finally {
+            returning.close()
+        }
+
+        server.enqueue(MockResponse().setResponseCode(503).setBody("later"))
+        val error = assertFailsWith<NetworkException> { fetcher.fetchWithHeaders(server.https()) }
+        assertEquals(503, error.status)
+        assertEquals(fetcher.failed(server.https(), 503).detail, error.detail)
+    }
+
+    @Test
     fun theDefaultLimitsAreThoseOfTheContract() {
         assertEquals(32L * 1024 * 1024, DocumentFetcher.MAX_BODY_BYTES)
         assertEquals(30.seconds, DocumentFetcher.TIMEOUT)

@@ -4,12 +4,17 @@ package sh.tinfoil.internal.gateway
 
 import okhttp3.Headers
 import okhttp3.HttpUrl
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import sh.tinfoil.CatalogEntry
 import sh.tinfoil.ConfigurationException
 import sh.tinfoil.ExperimentalTinfoilApi
 import sh.tinfoil.NetworkException
 import sh.tinfoil.TinfoilException
 import sh.tinfoil.internal.RouterDiscovery
+import sh.tinfoil.internal.transport.HttpSettings
 import sh.tinfoil.internal.transport.Urls
 import sh.tinfoil.internal.verification.DocumentFetcher
 import java.nio.ByteBuffer
@@ -55,6 +60,35 @@ internal class SelectedReplica(
 )
 
 /**
+ * A gateway's refusal to select a replica: its answer, with a client or
+ * server error status, to a request for one. For a caller's request it is
+ * the gateway's answer to that request, as its refusal of a sealed request
+ * is, and [error] is what it amounts to for a verification that no request
+ * started. It is not authenticated.
+ *
+ * It is thrown only to reach the one that asked for the replica, so there
+ * is no stack trace to fill in.
+ */
+internal class RefusedSelection(
+    private val answer: DocumentFetcher.Fetched,
+    val error: TinfoilException,
+) : Exception(null, null, false, false) {
+    /** The gateway's answer as the response to [request]: its status, its headers and its body. */
+    fun responseTo(request: Request): Response = Response.Builder()
+        .request(request)
+        .protocol(answer.protocol)
+        .code(answer.status)
+        .message(answer.message)
+        .headers(answer.headers)
+        .body(answer.body.toResponseBody(answer.headers[CONTENT_TYPE]?.toMediaTypeOrNull()))
+        .build()
+
+    private companion object {
+        const val CONTENT_TYPE = "Content-Type"
+    }
+}
+
+/**
  * Asks a gateway to select a replica for a caller that knows none.
  *
  * The gateway selects as it routes a request, and answers with the
@@ -80,6 +114,15 @@ internal object ReplicaSelection {
 
     private const val NOT_FOUND = 404
 
+    /** The statuses that a gateway refuses to select a replica with. */
+    private val REFUSALS = 400..599
+
+    /**
+     * What fetches a gateway's answers: as attestation documents are
+     * fetched, and with a refusal's answer returned for [fetch] to read.
+     */
+    fun fetcher(settings: HttpSettings): DocumentFetcher = DocumentFetcher(settings, returned = REFUSALS)
+
     /**
      * The replica that the gateway at [base], which ends with `/`, selects
      * for [caller]'s request with the cache [prefix], other than those
@@ -88,15 +131,18 @@ internal object ReplicaSelection {
      * The request carries the model, the caller's `Authorization` header
      * and the prefix, each when there is one, since the gateway selects
      * among the replicas that serve the credential's owner. It is sent to
-     * the gateway alone: a redirect is not followed.
+     * the gateway alone: a redirect is not followed. [fetcher] is one that
+     * [ReplicaSelection.fetcher] made.
      *
-     * @throws ConfigurationException if the gateway does not serve the
-     *   model, which it answers with a `404`.
+     * @throws RefusedSelection if the gateway answers with a client or
+     *   server error status. Its error is a [ConfigurationException] for a
+     *   `404`, with which the gateway says that it does not serve the
+     *   model, and a [NetworkException] for any other.
      * @throws NetworkException for any other failure to fetch the answer,
      *   and for an answer that names no replica, more than one, or one by
      *   a label that is not a host name.
      */
-    @Throws(TinfoilException::class)
+    @Throws(TinfoilException::class, RefusedSelection::class)
     suspend fun fetch(
         fetcher: DocumentFetcher,
         base: HttpUrl,
@@ -114,13 +160,18 @@ internal object ReplicaSelection {
         if (prefix.isNotEmpty()) {
             asking.addUnsafeNonAscii(GatewayRequest.CACHE_PREFIX_HEADER, prefix)
         }
-        val answer = try {
-            fetcher.fetchWithHeaders(RouterDiscovery.url(base, nonce, exclude, PATH), requestHeaders = asking.build())
-        } catch (e: NetworkException) {
-            if (e.status == NOT_FOUND) {
-                throw ConfigurationException("model ${quote(caller.model)} is not served by the gateway", cause = e)
-            }
-            throw e
+        val url = RouterDiscovery.url(base, nonce, exclude, PATH)
+        val answer = fetcher.fetchWithHeaders(url, requestHeaders = asking.build())
+        if (answer.status in REFUSALS) {
+            val failure = fetcher.failed(url, answer.status)
+            throw RefusedSelection(
+                answer,
+                if (answer.status == NOT_FOUND) {
+                    ConfigurationException("model ${quote(caller.model)} is not served by the gateway", cause = failure)
+                } else {
+                    failure
+                },
+            )
         }
         // A repeated header would name more than one replica for one document.
         val labels = answer.headers.values(GatewayRequest.SEAL_HEADER)

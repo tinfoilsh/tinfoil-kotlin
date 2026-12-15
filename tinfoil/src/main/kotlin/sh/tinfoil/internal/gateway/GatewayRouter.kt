@@ -331,7 +331,7 @@ internal class GatewayRouter private constructor(
         checkOpen()
         GatewayPolicy.requireNamed(model)
         val (leased, report) = if (named != null) {
-            candidate(Caller(model, NO_CREDENTIAL), NO_PREFIX)
+            unrequested(Caller(model, NO_CREDENTIAL))
         } else {
             val route = policy.resolve(model, catalogNow())
             firstVerified(route, rank(route.hosts, model, first = null), model)
@@ -400,7 +400,7 @@ internal class GatewayRouter private constructor(
     private suspend fun reverifyNamed(caller: Caller, named: CallerReplicas): VerificationReport {
         var failure: TinfoilException? = null
         repeat(ReplicaSelection.MAX_ANSWERS) {
-            val (key, replica) = candidate(caller, NO_PREFIX).first
+            val (key, replica) = unrequested(caller).first
             try {
                 val report = replica.connection.reverify()
                 checkOpen()
@@ -456,6 +456,11 @@ internal class GatewayRouter private constructor(
      * written again, at most [MAX_REROUTES] times. A replica that the
      * gateway names so joins those that it named for the caller.
      *
+     * The gateway may instead refuse to select a replica for the request,
+     * with a client or server error status. Its answer is then returned as
+     * the request's response, as its refusal of a sealed request is:
+     * nothing is verified or sealed, and the answer is not authenticated.
+     *
      * @throws ConfigurationException for a request that is refused, a model
      *   that the client does not serve, and a closed client.
      * @throws NetworkException if the gateway cannot be asked for a
@@ -488,7 +493,13 @@ internal class GatewayRouter private constructor(
         GatewayPolicy.requireNamed(model)
         val prefix = prepared.cachePrefix
         val caller = Caller(model, prepared.request.headers("Authorization").firstOrNull().orEmpty())
-        val first = candidate(caller, prefix).first
+        val first = try {
+            candidate(caller, prefix).first
+        } catch (refused: RefusedSelection) {
+            // The gateway's refusal to select a replica for the request is
+            // its answer to the request, as its refusal of a sealed one is.
+            return refused.responseTo(prepared.request)
+        }
         var key = first.first
         var replica: Replica? = first.second
 
@@ -645,6 +656,8 @@ internal class GatewayRouter private constructor(
      * [caller], in the order that [order] gives them, where one that no
      * longer verifies is forgotten for the caller; and with none of those,
      * the replica that the gateway selects.
+     *
+     * @throws RefusedSelection if the gateway refuses to select one.
      */
     private suspend fun candidate(caller: Caller, prefix: String): Pair<Pair<ReplicaKey, Replica>, VerificationReport> {
         val before = synchronized(lock) { rerouted[prefix] }
@@ -667,6 +680,19 @@ internal class GatewayRouter private constructor(
     }
 
     /**
+     * [candidate] for a verification that no request started, and so for a
+     * [caller] without a credential or a cache prefix. The gateway's
+     * refusal to select a replica is then no answer to a request, and is
+     * thrown as the error that it amounts to.
+     */
+    private suspend fun unrequested(caller: Caller): Pair<Pair<ReplicaKey, Replica>, VerificationReport> =
+        try {
+            candidate(caller, NO_PREFIX)
+        } catch (refused: RefusedSelection) {
+            throw refused.error
+        }
+
+    /**
      * The replica that the gateway selects for [caller]'s request with the
      * cache [prefix], once its attestation document, which comes with the
      * gateway's answer, verifies under the policy that is resolved for the
@@ -674,7 +700,9 @@ internal class GatewayRouter private constructor(
      * answer, for at most [ReplicaSelection.MAX_ANSWERS] answers; then the
      * last failure is thrown. A replica that already has a verification
      * that is valid, from another caller's requests, is not verified again.
-     * A failure to get an answer ends the search, and is thrown.
+     * A failure to get an answer ends the search, and is thrown; so does
+     * the gateway's refusal to select a replica, which is thrown unless a
+     * replica has failed before: that failure is then thrown instead.
      */
     private suspend fun selected(
         caller: Caller,
@@ -695,6 +723,11 @@ internal class GatewayRouter private constructor(
                 checkOpen()
                 failure?.let(e::addSuppressed)
                 throw e
+            } catch (refused: RefusedSelection) {
+                checkOpen()
+                // The gateway's refusal to select another replica does not
+                // replace the failure of the one that it selected before.
+                throw failure ?: refused
             }
             // Before the document is verified or anything is sealed.
             val route = policy.resolve(caller.model, Catalog(mapOf(caller.model to answer.entry)))
@@ -898,7 +931,7 @@ internal class GatewayRouter private constructor(
                 )
             }
             // Made here, so that closing the client always finds it.
-            val selections = if (catalog == null) DocumentFetcher(internals.http) else null
+            val selections = if (catalog == null) ReplicaSelection.fetcher(internals.http) else null
             return GatewayRouter(base, gatewayPolicy, secret, catalog, selections, ModelList(internals.http, Urls.isLoopback(base)), open)
         }
 

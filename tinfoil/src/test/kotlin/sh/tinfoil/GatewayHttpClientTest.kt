@@ -435,22 +435,81 @@ class GatewayHttpClientTest {
     }
 
     @Test
-    fun aGatewayThatHasNoOtherReplicaFailsTheRequestAsItAnswers() = test {
+    fun aRefusalToSelectAnotherReplicaDoesNotReplaceTheFailureOfTheOneBefore() = test {
         gateway.serve("m" to ("tinfoilsh/m" to listOf("a.example")))
         gateway.refuseEveryReplica()
         val client = gateway.client()
 
-        val error = assertFailsWith<NetworkException> { client.execute(client.post(chat())) }
+        // The gateway has no other replica, which it answers with a 503.
+        val error = assertFailsWith<AttestationException> { client.execute(client.post(chat())) }
 
-        assertEquals(503, error.status)
+        assertEquals(VerificationLayer.QUOTE, assertIs<VerificationException>(error.cause).layer)
         assertEquals(listOf(emptyList(), listOf("a.example")), gateway.selections.map { it.exclude })
-        // Why the replica that it named was not used is kept with the failure.
-        assertIs<AttestationException>(error.suppressed.single())
         assertEquals(0, gateway.received.size)
+
+        // Nor does it for a verification that no request started.
+        assertFailsWith<AttestationException> { client.ensureVerified("m") }
+        assertEquals(listOf(emptyList(), listOf("a.example")), gateway.selections.drop(2).map { it.exclude })
     }
 
     @Test
-    fun anAnswerThatNamesNoReplicaIsANetworkErrorAndAModelThatIsNotServedAConfigurationError() = test {
+    fun theGatewaysRefusalToSelectAReplicaIsTheRequestsResponse() = test {
+        val client = gateway.client()
+        val unserved = """{"error":{"message":"model not found","type":"invalid_request_error"}}"""
+        val unavailable = """{"error":{"message":"no healthy replica","type":"server_error"}}"""
+        val refusals = listOf(
+            Triple(404, unserved, null),
+            Triple(503, unavailable, "7"),
+            Triple(401, "", null),
+        )
+        for ((status, body, retryAfter) in refusals) {
+            gateway.selection = {
+                MockResponse().setResponseCode(status).setHeader("Content-Type", "application/json; charset=utf-8").setBody(body)
+                    .apply { retryAfter?.let { setHeader("Retry-After", it) } }
+            }
+
+            val recoverable = client.executeRecoverable(client.post(chat()))
+
+            val response = recoverable.response
+            assertEquals(status, response.code)
+            assertEquals("application/json; charset=utf-8", response.header("Content-Type"))
+            assertEquals("application/json; charset=utf-8", response.body!!.contentType().toString())
+            assertEquals(retryAfter, response.header("Retry-After"))
+            assertEquals(client.baseUrl.resolve("v1/chat/completions"), response.request.url)
+            assertNull(response.request.header("X-Tinfoil-Seal"))
+            assertNull(recoverable.recoveryToken)
+            assertEquals(body, response.text(), "$status")
+        }
+        // Each request asked the gateway once. Nothing was verified or
+        // sealed, and no replica's document was fetched.
+        assertEquals(refusals.map { emptyList<String>() }, gateway.selections.map { it.exclude })
+        assertEquals(0, gateway.verifications)
+        assertEquals(0, gateway.received.size)
+        assertEquals(emptyList(), gateway.attestationFetches)
+        assertEquals(emptyList(), client.replicas())
+    }
+
+    @Test
+    fun aRefusalToSelectAReplicaForAVerificationThatNoRequestStartedIsAnError() = test {
+        val client = gateway.client()
+
+        gateway.selection = { MockResponse().setResponseCode(404).setBody("unknown model") }
+        val unserved = assertFailsWith<ConfigurationException> { client.ensureVerified("m") }
+        assertEquals("model \"m\" is not served by the gateway", unserved.detail)
+        assertEquals(404, assertIs<NetworkException>(unserved.cause).status)
+        assertFailsWith<ConfigurationException> { client.reverify("m") }
+
+        for (status in listOf(401, 429, 503)) {
+            gateway.selection = { MockResponse().setResponseCode(status).setHeader("Retry-After", "7").setBody("later") }
+            assertEquals(status, assertFailsWith<NetworkException>("$status") { client.ensureVerified("m") }.status)
+            assertEquals(status, assertFailsWith<NetworkException>("$status") { client.reverify("m") }.status)
+        }
+        assertEquals(0, gateway.verifications)
+        assertEquals(emptyList(), client.replicas())
+    }
+
+    @Test
+    fun anAnswerThatNamesNoReplicaIsANetworkError() = test {
         val client = gateway.client()
         val unusable = mapOf(
             "no label" to MockResponse().setBody("a.example"),
@@ -458,9 +517,9 @@ class GatewayHttpClientTest {
             "an empty label" to MockResponse().setBody("a.example").addHeader("X-Tinfoil-Seal", ""),
             "a label that is not a host name" to gateway.selected("a.example/b", repo = "tinfoilsh/m"),
             "a label with user information" to gateway.selected("user@a.example", repo = "tinfoilsh/m"),
-            "an error status" to MockResponse().setResponseCode(503),
-            "an unauthorized status" to MockResponse().setResponseCode(401),
             "a redirect" to MockResponse().setResponseCode(307).setHeader("Location", "${gateway.baseUrl}elsewhere"),
+            "a redirect that names no target" to MockResponse().setResponseCode(302).setBody("elsewhere"),
+            "a status that is neither an answer nor a refusal" to MockResponse().setResponseCode(304),
         )
         for ((what, answer) in unusable) {
             gateway.selection = { answer }
@@ -469,12 +528,6 @@ class GatewayHttpClientTest {
         }
         // The request carries the credential, so it is sent to the gateway alone.
         assertFalse(gateway.requestUrls.any { it.endsWith("elsewhere") }, "a redirect was followed")
-
-        gateway.selection = { MockResponse().setResponseCode(404) }
-        val unserved = assertFailsWith<ConfigurationException> { client.execute(client.post(chat())) }
-        assertEquals("model \"m\" is not served by the gateway", unserved.detail)
-        assertFailsWith<ConfigurationException> { client.ensureVerified("m") }
-        assertFailsWith<ConfigurationException> { client.reverify("m") }
 
         assertEquals(0, gateway.verifications)
         assertEquals(0, gateway.received.size)
@@ -1072,7 +1125,7 @@ class GatewayHttpClientTest {
     }
 
     @Test
-    fun aPinnedModelThatTheGatewayDoesNotServeIsAConfigurationError() = test {
+    fun aPinnedModelThatTheGatewayDoesNotServeIsNotVerifiedOrSealedTo() = test {
         gateway.serve("m" to ("tinfoilsh/m" to listOf("a.example")), "foreign" to ("acme/x" to listOf("a.example")))
         val pins = mapOf(
             "unknown" to ModelPin("tinfoilsh/unknown"),
@@ -1083,11 +1136,17 @@ class GatewayHttpClientTest {
         )
         val client = gateway.client(modelPins = pins)
         for (model in pins.keys) {
-            val error = assertFailsWith<ConfigurationException>(model) { client.execute(client.post(chat(model = model))) }
             // The gateway does not route the model, or names no repository of Tinfoil's for it.
             val why = if (model == "foreign") "has no valid bare tinfoilsh/ repository with replicas" else "is not served by the gateway"
-            assertTrue(error.detail.contains(why), error.detail)
-            assertFailsWith<ConfigurationException>(model) { client.ensureVerified(model) }
+            if (model == "foreign") {
+                val error = assertFailsWith<ConfigurationException>(model) { client.execute(client.post(chat(model = model))) }
+                assertTrue(error.detail.contains(why), error.detail)
+            } else {
+                // A model that it does not route is one that it answers for by itself.
+                client.execute(client.post(chat(model = model))).use { assertEquals(404, it.code, model) }
+            }
+            val unverified = assertFailsWith<ConfigurationException>(model) { client.ensureVerified(model) }
+            assertTrue(unverified.detail.contains(why), unverified.detail)
         }
         assertEquals(0, gateway.received.size)
         assertEquals(0, gateway.verifications)
@@ -2240,7 +2299,7 @@ class GatewayHttpClientTest {
         }
         client.newCall(client.post(chat())).enqueue(callback)
         awaitUntil { answers.size == 1 }
-        client.newCall(client.post(chat(model = "unknown"))).enqueue(callback)
+        client.newCall(client.post("{}")).enqueue(callback)
         awaitUntil { answers.size == 2 }
         assertEquals("ok", answers[0])
         assertTrue(answers[1].contains("configuration error"), answers[1])
@@ -2248,7 +2307,7 @@ class GatewayHttpClientTest {
 
     @Test
     fun nothingThatIsSecretIsInAMessageOrADescription() = test {
-        gateway.serve("m" to ("tinfoilsh/m" to listOf("a.example")))
+        gateway.serve("m" to ("tinfoilsh/m" to listOf("a.example")), "unknown" to ("acme/unknown" to listOf("a.example")))
         val secret = "a-secret-that-must-stay-on-the-device"
         gateway.endorse = { _, _ -> gateway.refuse() }
         val client = gateway.client(userCacheSecret = secret)

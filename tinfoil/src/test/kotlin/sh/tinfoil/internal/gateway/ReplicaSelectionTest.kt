@@ -5,6 +5,7 @@ package sh.tinfoil.internal.gateway
 import kotlinx.coroutines.runBlocking
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.Request
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.RecordedRequest
@@ -15,7 +16,6 @@ import sh.tinfoil.NetworkException
 import sh.tinfoil.internal.RouterDiscovery
 import sh.tinfoil.internal.SdkIdentity
 import sh.tinfoil.internal.transport.HttpSettings
-import sh.tinfoil.internal.verification.DocumentFetcher
 import sh.tinfoil.testing.TestAuthority
 import sh.tinfoil.testing.httpsServer
 import java.security.MessageDigest
@@ -25,14 +25,16 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 /** Asking a gateway to select a replica: what it is asked, how its answer is read, and which replicas are kept for a caller. */
 class ReplicaSelectionTest {
     private val authority = TestAuthority()
     private val server = httpsServer(authority.issue())
-    private val fetcher = DocumentFetcher(HttpSettings(authority.trust))
+    private val fetcher = ReplicaSelection.fetcher(HttpSettings(authority.trust))
     private val nonce = ByteArray(32) { it.toByte() }
     private val hex = nonce.joinToString("") { "%02x".format(it) }
 
@@ -109,7 +111,6 @@ class ReplicaSelectionTest {
             "a label with a path" to answer("a/b"),
             "a label with user information" to answer("user@replica.example"),
             "a label that is a URL" to answer("https://replica.example"),
-            "an error status" to answer().setResponseCode(503),
             "a redirect" to MockResponse().setResponseCode(302).setHeader("Location", "/elsewhere"),
         )
         for ((what, response) in unusable) {
@@ -159,15 +160,41 @@ class ReplicaSelectionTest {
     }
 
     @Test
-    fun aModelThatTheGatewayDoesNotServeIsAConfigurationError() {
-        server.enqueue(MockResponse().setResponseCode(404).setBody("unknown model"))
-        val error = assertFailsWith<ConfigurationException> { select(Caller("a \"model\"", "Bearer key")) }
-        assertEquals("model \"a \\\"model\\\"\" is not served by the gateway", error.detail)
+    fun aRefusalIsKeptAsTheGatewayAnsweredItAndAsTheErrorThatItAmountsTo() {
+        val request = Request.Builder().url(gateway()).build()
+
+        // The gateway does not serve the model.
+        server.enqueue(MockResponse().setResponseCode(404).setHeader("Content-Type", "text/plain; charset=utf-8").setBody("unknown model"))
+        val unserved = assertFailsWith<RefusedSelection> { select(Caller("a \"model\"", "Bearer key")) }
+        assertEquals("model \"a \\\"model\\\"\" is not served by the gateway", assertIs<ConfigurationException>(unserved.error).detail)
+        unserved.responseTo(request).use { response ->
+            assertSame(request, response.request)
+            assertEquals(404, response.code)
+            assertEquals("text/plain; charset=utf-8", response.header("Content-Type"))
+            assertEquals("text/plain; charset=utf-8", response.body!!.contentType().toString())
+            assertEquals("unknown model", response.body!!.string())
+        }
+
+        // Any other client or server error status, with or without a body.
+        for (status in listOf(400, 401, 429, 500, 503, 599)) {
+            server.enqueue(MockResponse().setResponseCode(status).setHeader("Retry-After", "7"))
+            val refused = assertFailsWith<RefusedSelection>("$status") { select() }
+            val error = assertIs<NetworkException>(refused.error)
+            assertEquals(status, error.status)
+            assertFalse(error.message!!.contains("Bearer key"), "$status")
+            refused.responseTo(request).use { response ->
+                assertEquals(status, response.code)
+                assertEquals("7", response.header("Retry-After"))
+                assertNull(response.body!!.contentType())
+                assertEquals("", response.body!!.string())
+            }
+        }
+        val asked = server.requestCount
 
         // What cannot be asked is refused before anything is sent.
         assertFailsWith<ConfigurationException> { select(Caller("modèle", "")) }
         assertFailsWith<ConfigurationException> { select(nonce = ByteArray(16)) }
-        assertEquals(1, server.requestCount)
+        assertEquals(asked, server.requestCount)
     }
 
     private fun replica(number: Int) = ReplicaKey("r$number.example", "tinfoilsh/m", "m")
