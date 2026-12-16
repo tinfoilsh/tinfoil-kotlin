@@ -176,10 +176,12 @@ public class RouterOptions internal constructor() {
     public var policy: Policy = Policy()
 
     /**
-     * The prompt-cache scope of the client's requests. It is added to the
+     * The prompt-cache scope of the client's requests. Two values that are
+     * derived from it are set in the
      * JSON body of a `POST` to a chat, completions or responses path, and
      * such a request is refused if its body cannot be examined; see
-     * [RouterHttpClient.execute]. Requests with the same secret, under the
+     * [RouterHttpClient.execute]. The secret itself is never sent. Requests
+     * with the same secret, under the
      * same API key, share cached prompt prefixes. Null or empty selects a
      * random secret that is generated once in each process, kept only in
      * memory, and shared by every client in the process that is given none;
@@ -260,10 +262,10 @@ public class GatewayOptions internal constructor() {
      * a deprecated repository pin, by the model's name as requests give it,
      * and optionally a trust policy for the model. A model that it does not
      * name is served only from the `tinfoil-inference` config registry
-     * project that the catalog names for it, which its replicas are
-     * verified against; a request for any other model fails with a
-     * [ConfigurationException] without contacting a replica. It is empty by
-     * default. The map is copied when the block returns.
+     * project that the gateway, or the [catalog], names for it, which its
+     * replicas are verified against; a request for any other model fails
+     * with a [ConfigurationException] before anything is sealed. It is
+     * empty by default. The map is copied when the block returns.
      */
     public var modelPins: Map<String, ModelPin> = emptyMap()
 
@@ -273,11 +275,11 @@ public class GatewayOptions internal constructor() {
      * `https://inference-gateway.tinfoil.sh/`. It must be an absolute
      * `https` URL without user information, a query or a fragment. Its path,
      * if any, is where the gateway is mounted, not the API path, as for the
-     * proxy URL of [Transport.Ehbp]: requests, the catalog, the attestation
-     * relay and an OpenAI client's API path, `/v1/` by default, all join
-     * under it, whether or not it ends with `/`. So with
-     * `https://gateway.example/tinfoil`, the catalog is read from
-     * `https://gateway.example/tinfoil/catalog`, attestation documents are
+     * proxy URL of [Transport.Ehbp]: requests, the replica attestation, the
+     * attestation relay and an OpenAI client's API path, `/v1/` by default,
+     * all join under it, whether or not it ends with `/`. So with
+     * `https://gateway.example/tinfoil`, a replica is asked for at
+     * `https://gateway.example/tinfoil/replica-attestation`, attestation documents are
      * fetched through `https://gateway.example/tinfoil/.well-known/tinfoil-attestation`,
      * and chat completions go to
      * `https://gateway.example/tinfoil/v1/chat/completions`.
@@ -296,7 +298,9 @@ public class GatewayOptions internal constructor() {
     /**
      * The prompt-cache scope of the client's requests; see
      * [GatewayHttpClient.execute]. Requests with the same secret, under the
-     * same API key, share cached prompt prefixes. A non-empty
+     * same API identity, share cached prompt prefixes: nothing but the
+     * secret enters what the client sends for it, so give no two callers
+     * whose caches are to be kept apart the same one. A non-empty
      * `user_cache_secret` string in a request's body is used in its place,
      * so a server can give each of its users a cache of their own. Null
      * selects a random secret that is generated once in each process,
@@ -304,7 +308,7 @@ public class GatewayOptions internal constructor() {
      * is given none, and an empty one selects it too; no environment
      * variable or file is read, and nothing is written. Set one to keep the
      * scope across processes or devices. Use an opaque random value, not a user ID or an API key: the gateway
-     * sees a cache prefix that is keyed on it, and could test guesses of a
+     * sees cache hints that are keyed on it, and could test guesses of a
      * secret that can be guessed, and then of the prompt.
      */
     public var userCacheSecret: String? = null
@@ -313,14 +317,14 @@ public class GatewayOptions internal constructor() {
      * Called with the verified facts of each replica's verification that
      * passes its trust policy, before the replica's key is used, and
      * whenever a replica is verified again. It throws to reject the
-     * replica, and the next replica of the model is then tried. It is not called for a verification that fails. It must
+     * replica, and another replica of the model is then tried. It is not called for a verification that fails. It must
      * not call back into the client.
      */
     public var verificationCheck: VerificationCheck? = null
 
     /**
      * Called once for every attempt to verify a replica, whether it passes
-     * or fails: with the replica's host, and the attempt's outcome: its
+     * or fails: with the replica's host or label, and the attempt's outcome: its
      * [VerificationReport], or the [TinfoilException] that it failed with,
      * as [EnclaveOptions.onVerificationAttempt] describes for one
      * enclave.
@@ -334,17 +338,19 @@ public class GatewayOptions internal constructor() {
     public var onVerificationAttempt: ((host: String, attempt: VerificationAttempt) -> Unit)? = null
 
     /**
-     * Called for every request, and by [GatewayHttpClient.models] and
-     * [GatewayHttpClient.ensureVerified], in place of the gateway's
-     * catalog, which is then never fetched. It is called on the thread that
-     * makes the request, so it must be fast, and safe to call from several
-     * threads. Its entries are held to the same rule as the gateway's: a
+     * Called for every request, and by [GatewayHttpClient.ensureVerified]
+     * and [GatewayHttpClient.reverify], to say which replicas serve each
+     * model: the client then chooses each request's replica among the
+     * hosts of the model's entry, for every credential, and never asks the
+     * gateway to select one. It is called on the thread that makes the
+     * request, so it must be fast, and safe to call from several threads.
+     * Its entries are held to the same rule as what the gateway names: a
      * model with neither a `tinfoilsh/<name>` repository nor a
      * `tinfoil-inference/<name>` project, or that has no replicas, is not
-     * served. Null fetches the gateway's catalog in
-     * `create`, and again whenever the client is used and the last fetch is
-     * more than 10 seconds old; a fetch that fails keeps the last catalog.
-     * Nothing is fetched while the client is idle.
+     * served. With null, the gateway selects: the client asks it for a
+     * replica, which comes with its attestation document, when it knows
+     * none for a request, and then uses the replicas that the gateway
+     * names. [GatewayHttpClient.fetchCatalog] reads a gateway's catalog.
      */
     public var catalog: (() -> Catalog)? = null
 

@@ -6,6 +6,7 @@ package sh.tinfoil.openai
 
 import com.openai.core.ClientOptions
 import com.openai.core.JsonValue
+import com.openai.errors.NotFoundException
 import com.openai.errors.OpenAIException
 import com.openai.models.chat.completions.ChatCompletionChunk
 import com.openai.models.audio.transcriptions.TranscriptionCreateParams
@@ -21,9 +22,10 @@ import sh.tinfoil.ConfigurationException
 import sh.tinfoil.ExperimentalTinfoilApi
 import sh.tinfoil.GatewayHttpClient
 import sh.tinfoil.ModelPin
-import sh.tinfoil.NetworkException
 import sh.tinfoil.testing.TestGateway
 import sh.tinfoil.testing.containsText
+import sh.tinfoil.testing.sentCacheMembers
+import sh.tinfoil.testing.sentCacheSecret
 import sh.tinfoil.tinfoilException
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -31,6 +33,8 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
@@ -94,8 +98,7 @@ class GatewayOpenAIClientTest {
 
                 assertEquals(
                     listOf(
-                        "https://${mounted.host}/tinfoil/catalog",
-                        "https://${mounted.host}/tinfoil/.well-known/tinfoil-attestation",
+                        "https://${mounted.host}/tinfoil/replica-attestation",
                         "https://${mounted.host}/tinfoil/v1/chat/completions",
                     ),
                     mounted.requestUrls.map { it.substringBefore('?') },
@@ -111,7 +114,8 @@ class GatewayOpenAIClientTest {
         gateway.serve("a-model" to ("tinfoilsh/a-model" to listOf("a.example")))
         gateway.answer = { it.reply(completionJson("sealed answer")) }
         val client = client(tinfoilEvents = setOf(TinfoilEvent.WEB_SEARCH))
-        val prompt = "a-prompt-that-must-not-be-seen-on-the-wire"
+        // Longer than what one token of the cache hints covers of it.
+        val prompt = "a-prompt-that-must-not-be-seen-on-the-wire".repeat(100)
 
         val answer = client.openAI.chat().completions().create(params(prompt))
 
@@ -127,9 +131,10 @@ class GatewayOpenAIClientTest {
         assertEquals("web_search", received.request.getHeader("X-Tinfoil-Events"))
         assertFalse(received.wire.containsText(prompt), "the prompt was sent in the clear")
         val text = received.text!!
-        assertTrue(text.contains(prompt) && Regex(""","cache_salt":"[A-Za-z0-9_-]{43}"}$""").containsMatchIn(text), text)
-        assertFalse(text.contains("user_cache_secret"))
-        assertEquals(64, received.request.getHeader("X-Tinfoil-Cache-Prefix")!!.length)
+        assertTrue(text.contains(prompt) && text.endsWith(""",${sentCacheMembers("test-secret")}}"""), text)
+        // The partition, the first user message within its budget, and the whole of it.
+        val hints = received.request.getHeader("X-Tinfoil-Cache-Hints")!!
+        assertTrue(Regex("v=1; p=[0-9a-f]{32}; u=[0-9a-f]{32}; c=[0-9a-f]{32}; n=[0-9]+").matches(hints), hints)
         assertEquals("Client(baseUrl=${gateway.baseUrl}v1/)", client.toString())
     }
 
@@ -137,14 +142,16 @@ class GatewayOpenAIClientTest {
     fun anAsyncCompletionAndAStreamedOneAreOpenedAsTheyArrive() = test {
         gateway.serve("a-model" to ("tinfoilsh/a-model" to listOf("a.example", "b.example")))
         val client = client()
+        // One conversation, which its cache hints keep on one replica.
+        val conversation = params("a long prompt ".repeat(400))
         gateway.answer = { it.reply(completionJson("async")) }
-        assertEquals("async", client.openAIAsync.chat().completions().create(params()).await().choices().single().message().content().get())
+        assertEquals("async", client.openAIAsync.chat().completions().create(conversation).await().choices().single().message().content().get())
 
         val events = chunk("one") + chunk("two") + chunk("three") + "data: [DONE]\n\n"
         gateway.answer = { it.reply(events, pieces = 7).setHeader("Content-Type", "text/event-stream") }
-        val chunks = client.openAIAsync.chat().completions().createStreaming(params()).asFlow().toList()
+        val chunks = client.openAIAsync.chat().completions().createStreaming(conversation).asFlow().toList()
         assertEquals(listOf("one", "two", "three"), texts(chunks))
-        client.openAI.chat().completions().createStreaming(params()).use { stream ->
+        client.openAI.chat().completions().createStreaming(conversation).use { stream ->
             assertEquals(listOf("one", "two", "three"), texts(stream.stream().toList()))
         }
         assertEquals(3, gateway.received.count { it.sealed })
@@ -181,19 +188,22 @@ class GatewayOpenAIClientTest {
         client.openAI.chat().completions().create(scoped)
         client.openAI.chat().completions().create(params())
 
-        val salts = gateway.received.map { Regex("\"cache_salt\":\"([A-Za-z0-9_-]{43})\"").find(it.text!!)!!.groupValues[1] }
-        assertEquals(2, salts.toSet().size)
+        val secrets = gateway.received.map { Regex("\"user_cache_secret\":\"([A-Za-z0-9_-]{43})\"").find(it.text!!)!!.groupValues[1] }
+        assertEquals(listOf(sentCacheSecret(own), sentCacheSecret("the-clients-secret-0123456789")), secrets)
         for (received in gateway.received) {
             val everything = received.wire + received.plaintext!! + received.request.headers.toString().toByteArray()
             assertFalse(everything.containsText(own))
             assertFalse(everything.containsText("the-clients-secret-0123456789"))
-            assertFalse(everything.containsText("user_cache_secret"))
         }
     }
 
     @Test
     fun failuresOfTheGatewayClientReachTheCallerWithTheirCategoryAndAreNotSentAgain() = test {
-        gateway.serve("a-model" to ("tinfoilsh/a-model" to listOf("a.example")), "pinned" to ("tinfoilsh/other" to listOf("a.example")))
+        gateway.serve(
+            "a-model" to ("tinfoilsh/a-model" to listOf("a.example", "b.example", "c.example", "d.example")),
+            "pinned" to ("tinfoilsh/other" to listOf("a.example")),
+            "unknown" to ("acme/unknown" to listOf("a.example")),
+        )
         val client = client(
             modelPins = mapOf("a-model" to ModelPin("tinfoilsh/a-model"), "pinned" to ModelPin("tinfoilsh/pinned")),
         )
@@ -202,26 +212,61 @@ class GatewayOpenAIClientTest {
         assertIs<ConfigurationException>(unknown.tinfoilException)
         val moved = assertFailsWith<OpenAIException> { client.openAI.chat().completions().create(params(model = "pinned")) }
         assertIs<AttestationException>(moved.tinfoilException)
-        // A request that names no model, as a listing of models does not.
-        val unnamed = assertFailsWith<OpenAIException> { client.openAI.models().list() }
-        assertIs<ConfigurationException>(unnamed.tinfoilException)
         assertEquals(0, gateway.received.size)
-        assertEquals(emptyList(), gateway.attestationFetches)
+        assertEquals(0, gateway.verifications)
 
         gateway.refuseEveryReplica()
         val untrusted = assertFailsWith<OpenAIException> { client.openAI.chat().completions().create(params()) }
         assertIs<AttestationException>(untrusted.tinfoilException)
-        assertEquals(2, gateway.attestationFetches.size, "the OpenAI SDK did not send the request again")
+        // One request asks the gateway for three replicas, and no more.
+        assertEquals(3, gateway.selections.count { it.model == "a-model" }, "the OpenAI SDK sent the request again")
     }
 
     @Test
-    fun optionsAreCheckedBeforeAnyIoAndACatalogThatCannotBeFetchedFailsTheCreation() = test {
+    fun theGatewaysRefusalToSelectAReplicaIsAnApiErrorAndNotAFailureOfThisSdk() = test {
+        // The gateway does not serve the model, and says so by itself.
+        gateway.selection = {
+            MockResponse().setResponseCode(404).setHeader("Content-Type", "application/json")
+                .setBody("""{"error":{"message":"model not found","type":"invalid_request_error","code":"model_not_found"}}""")
+        }
+        val client = client()
+
+        val error = assertFailsWith<NotFoundException> { client.openAI.chat().completions().create(params()) }
+
+        assertEquals(404, error.statusCode())
+        assertNull(error.tinfoilException)
+        assertEquals(1, gateway.selections.size, "the OpenAI SDK sent the request again")
+        assertEquals(0, gateway.verifications)
+        assertEquals(0, gateway.received.size)
+    }
+
+    @Test
+    fun theModelListIsTheGatewaysOwnAnswer() = test {
+        gateway.answer = {
+            MockResponse().setHeader("Content-Type", "application/json")
+                .setBody("""{"object":"list","data":[{"id":"a-model","object":"model","created":1,"owned_by":"tinfoil"}]}""")
+        }
+        val client = client()
+
+        assertEquals(listOf("a-model"), client.openAI.models().list().data().map { it.id() })
+
+        // The request names no model, so it goes to the gateway as it is:
+        // nothing is sealed, and no replica is selected or verified.
+        val sent = gateway.received.single().request
+        assertEquals("/v1/models", sent.path)
+        assertEquals("Bearer $KEY", sent.getHeader("Authorization"))
+        assertEquals(null, sent.getHeader("X-Tinfoil-Seal"))
+        assertEquals(1, gateway.server.requestCount)
+        assertEquals(0, gateway.verifications)
+    }
+
+    @Test
+    fun optionsAreCheckedAndAClientIsCreatedWithoutAnyIo() = test {
         assertFailsWith<ConfigurationException> { client(modelPins = mapOf("a-model" to ModelPin("acme/a-model"))) }
         assertFailsWith<ConfigurationException> { client(baseUrl = "http://${gateway.host}/v1/") }
         assertFailsWith<ConfigurationException> { client(baseUrl = "") }
+        client()
         assertEquals(0, gateway.server.requestCount)
-        gateway.catalog = { MockResponse().setResponseCode(500) }
-        assertFailsWith<NetworkException> { client() }
     }
 
     @Test
@@ -244,7 +289,7 @@ class GatewayOpenAIClientTest {
         client.close()
         val error = assertFailsWith<OpenAIException> { client.openAI.chat().completions().create(params()) }
         assertIs<ConfigurationException>(error.tinfoilException)
-        assertEquals(listOf("a-model"), client.gatewayHttp.models())
+        assertNotNull(client.gatewayHttp.ensureVerified("a-model").verifiedFacts)
     }
 
     private companion object {

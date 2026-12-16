@@ -49,7 +49,6 @@ import java.io.IOException
 import java.time.Instant
 import kotlin.coroutines.coroutineContext
 import kotlin.time.Duration
-import kotlin.time.TimeSource
 
 /**
  * One enclave's verification state and the requests that depend on it.
@@ -182,6 +181,18 @@ internal class EnclaveConnection(
     @Throws(TinfoilException::class)
     suspend fun verifyDocument(document: ByteArray, nonce: ByteArray): VerificationReport =
         verified(force = true, given = Given(document, nonce)).report
+
+    /**
+     * The report of a verification that is valid now, verifying first only
+     * when there is none: then [document], which the caller obtained as the
+     * enclave's attestation document for [nonce], is verified, in the one
+     * attempt that [verifyDocument] makes. It is for an enclave that is
+     * named together with its document, and that another caller may have
+     * verified already.
+     */
+    @Throws(TinfoilException::class)
+    suspend fun ensureVerified(document: ByteArray, nonce: ByteArray): VerificationReport =
+        verified(force = false, given = Given(document, nonce)).report
 
     /** Verifies again, even when the current verification is still valid. */
     @Throws(TinfoilException::class)
@@ -658,8 +669,6 @@ internal class Internals(
     val clock: () -> Instant = Instant::now,
     val retryDelay: Duration = Attestor.RETRY_DELAY,
     val discovery: RouterDiscovery.Settings = RouterDiscovery.Settings(),
-    /** What measures the time between fetches of a gateway's catalog. */
-    val timeSource: TimeSource = TimeSource.Monotonic,
     /**
      * What builds a verifier from a config trust, null for Tinfoil's public
      * registry, and a policy. It loads the verifier library, so it is

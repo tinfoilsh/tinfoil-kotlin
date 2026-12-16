@@ -7,6 +7,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import sh.tinfoil.Catalog
+import sh.tinfoil.CatalogEntry
 import sh.tinfoil.ExperimentalTinfoilApi
 import sh.tinfoil.GatewayHttpClient
 import sh.tinfoil.ModelPin
@@ -25,26 +26,26 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.time.Duration.Companion.milliseconds
-import kotlin.time.TestTimeSource
 
 /**
- * A gateway for tests: one HTTPS server that serves a catalog, relays the
- * attestation documents of replicas, and forwards sealed requests to them.
- * The replicas are not servers: each is an HPKE key that the gateway opens
- * requests with, by the replica that a request says it is sealed to, as a
- * real replica would. A verifier endorses whatever the test says.
+ * A gateway for tests: one HTTPS server that selects a replica for a caller
+ * that asks for one, serves a catalog, relays the attestation documents of
+ * replicas, and forwards sealed requests to them. The replicas are not
+ * servers: each is an HPKE key that the gateway opens requests with, by the
+ * replica that a request says it is sealed to, as a real replica would. A
+ * verifier endorses whatever the test says.
  */
 public class TestGateway(
     /**
      * Where the gateway is mounted on its server: `/` for its root, or a
-     * path that ends with `/`. Its catalog and attestation relay are served
-     * under it, and nothing is served outside it.
+     * path that ends with `/`. Its replica attestation, its catalog and its
+     * attestation relay are served under it, and nothing is served outside
+     * it.
      */
     public val mount: String = "/",
 ) : AutoCloseable {
     public val authority: TestAuthority = TestAuthority()
     public val clock: TestClock = TestClock()
-    public val timeSource: TestTimeSource = TestTimeSource()
     public val server: MockWebServer = httpsServer(authority.issue())
     public val host: String = "localhost:${server.port}"
     public val baseUrl: String = "https://$host$mount"
@@ -59,6 +60,56 @@ public class TestGateway(
     /** How many times the catalog was fetched. */
     public val catalogFetches: AtomicInteger = AtomicInteger()
 
+    /** What the gateway says of each model that it routes: what [route] was last given. */
+    @Volatile
+    private var routed: Map<String, CatalogEntry> = emptyMap()
+
+    /** A request for the gateway to select a replica, as it arrived. */
+    public class Selection(public val request: RecordedRequest) {
+        public val model: String? get() = request.getHeader("X-Tinfoil-Model")
+        public val authorization: String? get() = request.getHeader("Authorization")
+        public val cacheHints: String? get() = request.getHeader("X-Tinfoil-Cache-Hints")
+        public val nonce: String? get() = request.requestUrl!!.queryParameter("nonce")
+
+        /** The replicas that the request leaves out. */
+        public val exclude: List<String> get() = request.requestUrl!!.queryParameter("exclude")?.split(',').orEmpty()
+    }
+
+    /** Every request for the gateway to select a replica, in order. */
+    public val selections: CopyOnWriteArrayList<Selection> = CopyOnWriteArrayList<Selection>()
+
+    /**
+     * The replica that the gateway selects for a request, or null if it
+     * has none: the first of the model's replicas that the request does not
+     * leave out, unless a test says otherwise.
+     */
+    @Volatile
+    public var select: (Selection) -> String? = { asked -> routed[asked.model]?.hosts?.firstOrNull { it !in asked.exclude } }
+
+    /**
+     * What the gateway answers a request to select a replica: the replica
+     * that [select] names, by its label, with what the gateway says of the
+     * model and the replica's attestation document, which names the
+     * replica; a `404` for a model that it does not route.
+     */
+    @Volatile
+    public var selection: (Selection) -> MockResponse = { asked ->
+        val entry = routed[asked.model]
+        val label = select(asked)
+        when {
+            entry == null -> MockResponse().setResponseCode(404)
+            label == null -> MockResponse().setResponseCode(503)
+            else -> selected(label, entry.project, entry.repo)
+        }
+    }
+
+    /** The answer that selects the replica [label] of a model with [project] and [repo], each left out when it is empty. */
+    public fun selected(label: String, project: String = "", repo: String = ""): MockResponse =
+        MockResponse().setHeader("X-Tinfoil-Seal", label).setBody(label).apply {
+            if (project.isNotEmpty()) setHeader("X-Tinfoil-Project", project)
+            if (repo.isNotEmpty()) setHeader("X-Tinfoil-Repo", repo)
+        }
+
     /** The replicas whose attestation documents were fetched, in order. */
     public val attestationFetches: CopyOnWriteArrayList<String> = CopyOnWriteArrayList<String>()
 
@@ -66,7 +117,7 @@ public class TestGateway(
     @Volatile
     public var attestation: (replica: String) -> MockResponse = { MockResponse().setBody(it) }
 
-    /** Every request that was not for the catalog or an attestation document, in order. */
+    /** Every request that was not for a replica, the catalog or an attestation document, in order. */
     public val received: CopyOnWriteArrayList<Received> = CopyOnWriteArrayList<Received>()
 
     /** What a request that the gateway forwarded is answered. */
@@ -111,6 +162,7 @@ public class TestGateway(
                 requestUrls += url.toString()
                 return when {
                     !url.encodedPath.startsWith(mount) -> MockResponse().setResponseCode(404)
+                    url.encodedPath == "${mount}replica-attestation" -> Selection(request).also { selections += it }.let(selection)
                     url.encodedPath == "${mount}catalog" -> {
                         catalogFetches.incrementAndGet()
                         catalog()
@@ -138,20 +190,25 @@ public class TestGateway(
     public fun endorsement(replica: String): VerifiedFacts =
         verification("ab".repeat(32), clock().plusSeconds(3600), hpkePublicKey = key(replica).publicKey)
 
-    /** Serves [models] as the catalog: each model's config registry project and replicas. */
+    /** Routes [models], and serves them as the catalog: each model's config registry project and replicas. */
     public fun serveProjects(vararg models: Pair<String, Pair<String, List<String>>>) {
-        val body = models.joinToString(",", "{", "}") { (model, entry) ->
-            """"$model":{"project":"${entry.first}","hosts":[${entry.second.joinToString(",") { "\"$it\"" }}],"context":1048576}"""
-        }
-        catalog = { MockResponse().setHeader("Content-Type", "application/json").setBody(body) }
+        route(*models.map { (model, entry) -> model to CatalogEntry("", entry.second, entry.first) }.toTypedArray())
     }
 
-    /** Serves [models] as the catalog: each model's repository and replicas. */
+    /** Routes [models], and serves them as the catalog: each model's repository and replicas. */
     public fun serve(vararg models: Pair<String, Pair<String, List<String>>>) {
+        route(*models.map { (model, entry) -> model to CatalogEntry(entry.first, entry.second) }.toTypedArray())
+    }
+
+    /** Routes [models], and serves them as the catalog: what the gateway says of each. */
+    public fun route(vararg models: Pair<String, CatalogEntry>) {
         val body = models.joinToString(",", "{", "}") { (model, entry) ->
-            """"$model":{"repo":"${entry.first}","hosts":[${entry.second.joinToString(",") { "\"$it\"" }}],"context":1048576}"""
+            val named = listOf("repo" to entry.repo, "project" to entry.project).filter { it.second.isNotEmpty() }
+                .joinToString("") { (name, value) -> """"$name":"$value",""" }
+            """"$model":{$named"hosts":[${entry.hosts.joinToString(",") { "\"$it\"" }}],"context":1048576}"""
         }
         catalog = { MockResponse().setHeader("Content-Type", "application/json").setBody(body) }
+        routed = models.toMap()
     }
 
     private fun forward(request: RecordedRequest): MockResponse {
@@ -192,7 +249,6 @@ public class TestGateway(
         http = HttpSettings(trust = authority.trust),
         clock = clock,
         retryDelay = 1.milliseconds,
-        timeSource = timeSource,
         newVerifier = standInVerifiers(if (note == null) verifier else NotingVerifier(verifier, note), verifierRequests)
             .let { standIn -> { config, policy -> verifierFor(policy) ?: standIn(config, policy) } },
     )
@@ -216,7 +272,7 @@ public class TestGateway(
         this.catalog = catalog
     }.also { clients += it }
 
-    /** A client that is checked but has fetched nothing, so that any I/O shows. */
+    /** A client that is made on the calling thread, without a coroutine. */
     public fun unverified(
         modelPins: Map<String, ModelPin> = PINS,
         baseUrl: String? = this.baseUrl,

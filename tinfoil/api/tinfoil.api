@@ -185,7 +185,6 @@ public final class sh/tinfoil/GatewayHttpClient : sh/tinfoil/AttestedHttpClient 
 	public final fun execute (Lokhttp3/Request;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public final fun executeRecoverable (Lokhttp3/Request;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun getBaseUrl ()Lokhttp3/HttpUrl;
-	public final fun models (Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 	public fun newCall (Lokhttp3/Request;)Lokhttp3/Call;
 	public final fun replicas ()Ljava/util/List;
 	public final fun reverify (Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;

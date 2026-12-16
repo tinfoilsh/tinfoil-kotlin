@@ -2,6 +2,9 @@ package sh.tinfoil.internal.transport
 
 import java.util.BitSet
 
+/** A JSON value by where it is in a text: from [start] up to [end]. */
+internal class Span(val start: Int, val end: Int)
+
 /**
  * Where a member can be added to, or replaced in, the text of a JSON object
  * without touching any other byte of it.
@@ -15,18 +18,7 @@ import java.util.BitSet
  * for any conforming parser, so an edit at the positions that it reports
  * cannot be read differently by the server.
  */
-internal class JsonObjectText private constructor(
-    /** How many members the object has, repeats included. */
-    val memberCount: Int,
-    /** The index of the brace that closes the object. */
-    val closingBrace: Int,
-    /** How many members have the name that was asked about, in any spelling. */
-    val occurrences: Int,
-    /** Where the value of the last such member starts, or -1. */
-    val valueStart: Int,
-    /** The index after that value, or -1. */
-    val valueEnd: Int,
-) {
+internal object JsonObjectText {
     /** Told of each member of an object, in order, by where its name and its value are in the text. */
     internal fun interface MemberVisitor {
         /**
@@ -43,78 +35,60 @@ internal class JsonObjectText private constructor(
         fun element(start: Int, end: Int)
     }
 
-    internal companion object {
-        /**
-         * The deepest nesting that is read, the object itself included.
-         * Deeper texts are refused, as common server-side parsers do.
-         */
-        const val MAX_DEPTH: Int = 10_000
+    /**
+     * The deepest nesting that is read, the object itself included.
+     * Deeper texts are refused, as common server-side parsers do.
+     */
+    const val MAX_DEPTH: Int = 10_000
 
-        /**
-         * The layout of [text] if it is one JSON object with nothing but
-         * whitespace around it, counting the top-level members named
-         * [name]; otherwise null. Names are compared after their escapes
-         * are decoded, so that `"\u0061"` names the member `a`. Members of
-         * nested objects are not counted.
-         */
-        fun scan(text: ByteArray, name: String): JsonObjectText? {
-            var members = 0
-            var occurrences = 0
-            var start = -1
-            var end = -1
-            val closingBrace = members(text) { nameStart, nameEnd, valueStart, valueEnd ->
-                members++
-                if (isName(text, nameStart, nameEnd, name)) {
-                    occurrences++
-                    start = valueStart
-                    end = valueEnd
-                }
-            }
-            return if (closingBrace < 0) null else JsonObjectText(members, closingBrace, occurrences, start, end)
-        }
+    /**
+     * Tells [visitor] of each top-level member of the text between
+     * [from] and [to] if that is one JSON object with nothing but
+     * whitespace around it, and returns the index of the brace that
+     * closes it; otherwise returns -1, in which case what [visitor] was
+     * told means nothing. Members of nested objects are not visited.
+     */
+    fun members(text: ByteArray, from: Int = 0, to: Int = text.size, visitor: MemberVisitor): Int =
+        Scanner(text, from, to).scanObject(visitor)
 
-        /**
-         * Tells [visitor] of each top-level member of the text between
-         * [from] and [to] if that is one JSON object with nothing but
-         * whitespace around it, and returns the index of the brace that
-         * closes it; otherwise returns -1, in which case what [visitor] was
-         * told means nothing. Members of nested objects are not visited.
-         */
-        fun members(text: ByteArray, from: Int = 0, to: Int = text.size, visitor: MemberVisitor): Int =
-            Scanner(text, from, to).scanObject(visitor)
+    /**
+     * Tells [visitor] of each element of the text between [from] and
+     * [to] if that is one JSON array with nothing but whitespace around
+     * it, and returns true; otherwise returns false, in which case what
+     * [visitor] was told means nothing. Elements of nested arrays are
+     * not visited.
+     */
+    fun elements(text: ByteArray, from: Int, to: Int, visitor: ElementVisitor): Boolean =
+        Scanner(text, from, to).scanArray(visitor)
 
-        /**
-         * Tells [visitor] of each element of the text between [from] and
-         * [to] if that is one JSON array with nothing but whitespace around
-         * it, and returns true; otherwise returns false, in which case what
-         * [visitor] was told means nothing. Elements of nested arrays are
-         * not visited.
-         */
-        fun elements(text: ByteArray, from: Int, to: Int, visitor: ElementVisitor): Boolean =
-            Scanner(text, from, to).scanArray(visitor)
+    /**
+     * The index after the JSON value that starts at [from], after any
+     * whitespace, in the text up to [to]; or -1 if no value starts
+     * there. What follows the value is not read.
+     */
+    fun valueEnd(text: ByteArray, from: Int, to: Int): Int = Scanner(text, from, to).valueEnd()
 
-        /**
-         * Whether the name between [nameStart] and [nameEnd], as a
-         * [MemberVisitor] is given them, spells [name] once its escapes are
-         * decoded. [name] is ASCII.
-         */
-        fun isName(text: ByteArray, nameStart: Int, nameEnd: Int, name: String): Boolean =
-            Scanner(text, 0, text.size).isName(nameStart + 1, nameEnd - 1, name)
+    /**
+     * Whether the name between [nameStart] and [nameEnd], as a
+     * [MemberVisitor] is given them, spells [name] once its escapes are
+     * decoded. [name] is ASCII.
+     */
+    fun isName(text: ByteArray, nameStart: Int, nameEnd: Int, name: String): Boolean =
+        Scanner(text, 0, text.size).isName(nameStart + 1, nameEnd - 1, name)
 
-        /**
-         * Whether [text] is exactly one JSON value, of any kind, with
-         * nothing but whitespace around it.
-         */
-        fun isValue(text: ByteArray): Boolean = Scanner(text, 0, text.size).scanValue()
+    /**
+     * Whether [text] is exactly one JSON value, of any kind, with
+     * nothing but whitespace around it.
+     */
+    fun isValue(text: ByteArray): Boolean = Scanner(text, 0, text.size).scanValue()
 
-        /**
-         * The string that the text between [from] and [to] spells, if that
-         * is exactly one JSON string; otherwise null. An escape for half of
-         * a surrogate pair that has no other half decodes to U+FFFD, the
-         * replacement character.
-         */
-        fun string(text: ByteArray, from: Int, to: Int): String? = Scanner(text, from, to).decodeString()
-    }
+    /**
+     * The string that the text between [from] and [to] spells, if that
+     * is exactly one JSON string; otherwise null. An escape for half of
+     * a surrogate pair that has no other half decodes to U+FFFD, the
+     * replacement character.
+     */
+    fun string(text: ByteArray, from: Int, to: Int): String? = Scanner(text, from, to).decodeString()
 
     /** Reads the text from [from] up to [size], and nothing outside it. */
     private class Scanner(private val text: ByteArray, from: Int, private val size: Int) {
@@ -172,6 +146,9 @@ internal class JsonObjectText private constructor(
             skipWhitespace()
             return index == size
         }
+
+        /** The index after the value at the index, or -1. */
+        fun valueEnd(): Int = if (skipValue()) index else -1
 
         fun scanArray(visitor: ElementVisitor): Boolean {
             skipWhitespace()

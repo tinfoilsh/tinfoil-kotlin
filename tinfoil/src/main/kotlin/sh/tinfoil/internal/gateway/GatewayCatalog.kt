@@ -2,10 +2,6 @@
 
 package sh.tinfoil.internal.gateway
 
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.launch
 import okhttp3.HttpUrl
 import sh.tinfoil.Catalog
 import sh.tinfoil.CatalogEntry
@@ -19,8 +15,6 @@ import sh.tinfoil.internal.transport.Urls
 import sh.tinfoil.internal.verification.DocumentFetcher
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
-import kotlin.time.TimeMark
-import kotlin.time.TimeSource
 
 /**
  * Reads a gateway's catalog: which models the gateway routes, the repository
@@ -42,9 +36,6 @@ internal object GatewayCatalog {
 
     /** The config registry namespace of every project that a catalog may name: that of Tinfoil's model enclaves. */
     const val TRUSTED_NAMESPACE: String = "tinfoil-inference/"
-
-    /** How often a catalog is fetched again while it is used: as often as a gateway reloads its own. */
-    val REFRESH_INTERVAL: Duration = 10.seconds
 
     /** The time for one fetch of a catalog, redirects included. */
     val FETCH_TIMEOUT: Duration = 10.seconds
@@ -254,87 +245,4 @@ internal object GatewayCatalog {
     private fun unreadable(why: String) = NetworkException("decoding gateway catalog: $why")
 
     private val NULL = "null".toByteArray(Charsets.US_ASCII)
-}
-
-/**
- * A gateway's catalog, fetched on first use and again, on use, once
- * [GatewayCatalog.REFRESH_INTERVAL] has passed since the last fetch ended.
- *
- * Until a fetch has succeeded, callers wait for one, share it, and get its
- * failure; the next use tries again. After that no caller waits: the last
- * catalog is returned while a fetch runs behind it, and a fetch that fails
- * keeps that catalog for another interval. Nothing runs between uses, so a
- * client that is idle fetches nothing.
- */
-internal class CatalogCache(
-    private val fetch: suspend () -> Catalog,
-    /** Runs the fetches, which no single caller owns. Cancelling it ends them. */
-    private val scope: CoroutineScope,
-    private val timeSource: TimeSource = TimeSource.Monotonic,
-) {
-    private val lock = Any()
-
-    // Guarded by lock.
-    private var catalog: Catalog? = null
-    private var refreshAt: TimeMark? = null
-    private var loading: CompletableDeferred<Result<Catalog>>? = null
-
-    /**
-     * The catalog. Cancelling a caller that waits ends only its own wait.
-     *
-     * @throws TinfoilException if no catalog has been fetched yet and the
-     *   fetch fails.
-     */
-    @Throws(TinfoilException::class, CancellationException::class)
-    suspend fun get(): Catalog {
-        val first = synchronized(lock) {
-            val current = catalog
-            if (current != null) {
-                if (refreshAt?.hasPassedNow() != false && loading == null) {
-                    // Moved ahead now, so that later callers start no fetch
-                    // of their own; the fetch sets it again when it ends.
-                    refreshAt = timeSource.markNow() + GatewayCatalog.REFRESH_INTERVAL
-                    load()
-                }
-                return current
-            }
-            loading ?: load()
-        }
-        return first.await().getOrThrow()
-    }
-
-    /** Starts a fetch. Called with the lock held. */
-    private fun load(): CompletableDeferred<Result<Catalog>> {
-        val outcome = CompletableDeferred<Result<Catalog>>()
-        loading = outcome
-        val job = scope.launch {
-            val result = try {
-                Result.success(fetch())
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: TinfoilException) {
-                Result.failure(e)
-            } catch (e: Exception) {
-                Result.failure(NetworkException("fetching gateway catalog: ${e.message ?: e.javaClass.simpleName}", cause = e))
-            }
-            finish(outcome, result)
-        }
-        // A fetch that was cancelled, or never ran, leaves no one waiting.
-        job.invokeOnCompletion { finish(outcome, Result.failure(ConfigurationException("the client is closed"))) }
-        return outcome
-    }
-
-    private fun finish(outcome: CompletableDeferred<Result<Catalog>>, result: Result<Catalog>) {
-        synchronized(lock) {
-            if (loading !== outcome) {
-                return
-            }
-            loading = null
-            result.onSuccess { catalog = it }
-            if (catalog != null) {
-                refreshAt = timeSource.markNow() + GatewayCatalog.REFRESH_INTERVAL
-            }
-        }
-        outcome.complete(result)
-    }
 }

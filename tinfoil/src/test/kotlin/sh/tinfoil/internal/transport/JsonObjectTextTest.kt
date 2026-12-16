@@ -69,6 +69,25 @@ class JsonObjectTextTest {
     }
 
     @Test
+    fun theEndOfAValueIsFoundWhateverFollowsIt() {
+        val container = "{\"a\":[1,\"]}\"]}"
+        val text = " $container ,12.5e3 ,\"x\\\"y\"]"
+        val bytes = text.toByteArray()
+        fun valueAt(from: Int): String? =
+            JsonObjectText.valueEnd(bytes, from, bytes.size).takeIf { it >= 0 }?.let { text.substring(from, it).trim() }
+        assertEquals(container, valueAt(0))
+        assertEquals("12.5e3", valueAt(text.indexOf("12")))
+        assertEquals("\"x\\\"y\"", valueAt(text.indexOf("\"x")))
+        // No value starts at a separator, at a closing bracket or at the end.
+        for (from in listOf(text.indexOf(" ,") + 1, text.length - 1, text.length)) {
+            assertNull(valueAt(from), "$from")
+        }
+        // A value that does not end before the limit is none.
+        assertEquals(-1, JsonObjectText.valueEnd(bytes, 0, container.length))
+        assertEquals(1 + container.length, JsonObjectText.valueEnd(bytes, 0, 1 + container.length))
+    }
+
+    @Test
     fun stringsAreDecoded() {
         assertEquals("", string("\"\""))
         assertEquals("a\"b\\c/d\b\u000c\n\r\te", string("\"a\\\"b\\\\c\\/d\\b\\f\\n\\r\\te\""))

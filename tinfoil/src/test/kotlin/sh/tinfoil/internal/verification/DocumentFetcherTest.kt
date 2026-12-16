@@ -6,6 +6,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.mockwebserver.MockResponse
@@ -67,6 +68,30 @@ class DocumentFetcherTest {
         val second = server.takeRequest()
         assertNull(second.getHeader("Cookie"), "no cookies are kept")
         assertEquals(0, second.sequenceNumber, "each fetch has a connection of its own")
+    }
+
+    @Test
+    fun aFetchWithTheCallersHeadersSendsThemToItsUrlAloneAndFollowsNoRedirect() = runBlocking<Unit> {
+        val headers = Headers.headersOf("Authorization", "Bearer key", "X-Tinfoil-Model", "m", "Tinfoil-SDK", "another")
+        server.enqueue(MockResponse().setBody("document").setHeader("X-Tinfoil-Seal", "label"))
+
+        val fetched = fetcher.fetchWithHeaders(server.https(), requestHeaders = headers)
+
+        assertEquals("document", fetched.body.decodeToString())
+        assertEquals("label", fetched.headers["X-Tinfoil-Seal"])
+        val sent = server.takeRequest()
+        assertEquals("Bearer key", sent.getHeader("Authorization"))
+        assertEquals("m", sent.getHeader("X-Tinfoil-Model"))
+        assertEquals(listOf(SdkIdentity.NAME), sent.headers.values("Tinfoil-SDK"), "the SDK's identification is its own")
+
+        // A redirect would carry the headers elsewhere, so none is followed.
+        for (target in listOf("/elsewhere", server.https("/elsewhere").toString())) {
+            val before = server.requestCount
+            server.enqueue(redirect(target, 307))
+            val error = assertFailsWith<NetworkException>(target) { fetcher.fetchWithHeaders(server.https(), requestHeaders = headers) }
+            assertTrue(error.detail.contains("refusing a redirect"), error.detail)
+            assertEquals(1, server.requestCount - before, target)
+        }
     }
 
     @Test
@@ -147,6 +172,33 @@ class DocumentFetcherTest {
         } finally {
             capped.close()
         }
+    }
+
+    @Test
+    fun anErrorAnswerIsReturnedOnlyByAFetcherThatIsMadeToReturnIt() = runBlocking<Unit> {
+        val returning = DocumentFetcher(HttpSettings(authority.trust), maxBodyBytes = 1000, returned = 400..599)
+        try {
+            server.enqueue(MockResponse().setResponseCode(503).setHeader("Retry-After", "7").setBody("later"))
+            val fetched = returning.fetchWithHeaders(server.https())
+            assertEquals(503, fetched.status)
+            assertEquals("7", fetched.headers["Retry-After"])
+            assertEquals("later", fetched.body.decodeToString())
+            server.enqueue(MockResponse().setBody("document"))
+            assertEquals(200, returning.fetchWithHeaders(server.https()).status)
+
+            // Within the same cap, and no other status with it.
+            server.enqueue(MockResponse().setResponseCode(503).setBody("x".repeat(1001)))
+            assertTrue(assertFailsWith<NetworkException> { returning.fetch(server.https()) }.detail.contains("exceeds 1000 bytes"))
+            server.enqueue(MockResponse().setResponseCode(304))
+            assertEquals(304, assertFailsWith<NetworkException> { returning.fetch(server.https()) }.status)
+        } finally {
+            returning.close()
+        }
+
+        server.enqueue(MockResponse().setResponseCode(503).setBody("later"))
+        val error = assertFailsWith<NetworkException> { fetcher.fetchWithHeaders(server.https()) }
+        assertEquals(503, error.status)
+        assertEquals(fetcher.failed(server.https(), 503).detail, error.detail)
     }
 
     @Test

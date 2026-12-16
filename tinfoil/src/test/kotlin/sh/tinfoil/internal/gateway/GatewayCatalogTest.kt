@@ -2,14 +2,6 @@
 
 package sh.tinfoil.internal.gateway
 
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import okhttp3.mockwebserver.MockResponse
@@ -23,31 +15,23 @@ import sh.tinfoil.NetworkException
 import sh.tinfoil.internal.Internals
 import sh.tinfoil.internal.transport.HttpSettings
 import sh.tinfoil.testing.TestAuthority
-import sh.tinfoil.testing.awaitUntil
 import sh.tinfoil.testing.httpsServer
-import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
-import kotlin.test.assertIs
 import kotlin.test.assertNull
-import kotlin.test.assertSame
 import kotlin.test.assertTrue
-import kotlin.time.Duration.Companion.nanoseconds
 import kotlin.time.Duration.Companion.seconds
-import kotlin.time.TestTimeSource
 
-/** A gateway's catalog: what is read from it, what is kept, and when it is fetched. */
+/** A gateway's catalog: what is read from it, what is kept, and how it is fetched. */
 class GatewayCatalogTest {
     private val authority = TestAuthority()
     private val servers = ArrayList<MockWebServer>()
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @AfterTest
     fun shutDown() {
-        scope.cancel()
         servers.forEach { it.shutdown() }
     }
 
@@ -350,124 +334,5 @@ class GatewayCatalogTest {
         stranger.enqueue(MockResponse().setBody("{}"))
         assertFailsWith<NetworkException> { fetch(stranger) }
         assertEquals(0, stranger.requestCount)
-    }
-
-    // The cache.
-
-    private val old = Catalog(mapOf("old" to entry("tinfoilsh/old", "a.example")))
-    private val new = Catalog(mapOf("new" to entry("tinfoilsh/new", "b.example")))
-
-    private fun test(block: suspend CoroutineScope.() -> Unit) = runBlocking { withTimeout(30.seconds) { block() } }
-
-    @Test
-    fun concurrentFirstUsesShareOneFetchAndAFailureIsTriedAgainAtTheNextUse() = test {
-        val failure = NetworkException("gateway unavailable")
-        val release = CompletableDeferred<Unit>()
-        val fetches = AtomicInteger()
-        val cache = CatalogCache(
-            fetch = {
-                val n = fetches.incrementAndGet()
-                release.await()
-                if (n == 1) throw failure else old
-            },
-            scope = scope,
-        )
-        val waiters = (1..3).map { async(Dispatchers.IO) { runCatching { cache.get() } } }
-        val cancelled = launch(Dispatchers.IO) { cache.get() }
-        awaitUntil { fetches.get() == 1 }
-        // A waiter that is cancelled leaves without ending the shared fetch.
-        cancelled.cancelAndJoin()
-        release.complete(Unit)
-        for (waiter in waiters) {
-            assertSame(failure, waiter.await().exceptionOrNull())
-        }
-        assertEquals(1, fetches.get())
-
-        assertSame(old, cache.get())
-        assertSame(old, cache.get())
-        assertEquals(2, fetches.get(), "a catalog that was fetched is kept")
-    }
-
-    @Test
-    fun aCatalogIsRefreshedOnUseAfterTheIntervalWithoutMakingAnyoneWait() = test {
-        val time = TestTimeSource()
-        val fetches = AtomicInteger()
-        val gates = List(4) { CompletableDeferred<Catalog?>() }
-        val cache = CatalogCache(
-            fetch = {
-                val n = fetches.incrementAndGet()
-                gates[n - 1].await() ?: throw NetworkException("gateway unavailable")
-            },
-            scope = scope,
-            timeSource = time,
-        )
-        gates[0].complete(old)
-        assertSame(old, cache.get())
-
-        time += GatewayCatalog.REFRESH_INTERVAL - 1.nanoseconds
-        assertSame(old, cache.get())
-        assertEquals(1, fetches.get(), "a catalog is kept for the interval")
-
-        time += 1.nanoseconds
-        assertSame(old, cache.get(), "the last catalog is returned while a new one is fetched")
-        awaitUntil { fetches.get() == 2 }
-        assertSame(old, cache.get())
-        time += GatewayCatalog.REFRESH_INTERVAL * 3
-        assertSame(old, cache.get())
-        assertEquals(2, fetches.get(), "a use during a fetch starts no second one, however long the fetch takes")
-
-        // The fetch fails: the last catalog is kept for another interval,
-        // which starts when the fetch ends.
-        gates[1].complete(null)
-        awaitUntil { runBlocking { cache.get() }; true }
-        Thread.sleep(50)
-        time += GatewayCatalog.REFRESH_INTERVAL - 1.nanoseconds
-        assertSame(old, cache.get())
-        Thread.sleep(50)
-        assertEquals(2, fetches.get(), "a failed fetch is not tried again before the interval has passed")
-
-        time += 1.nanoseconds
-        assertSame(old, cache.get())
-        awaitUntil { fetches.get() == 3 }
-        gates[2].complete(new)
-        awaitUntil { runBlocking { cache.get() } === new }
-        assertEquals(3, fetches.get())
-    }
-
-    @Test
-    fun nothingIsFetchedWhileTheCatalogIsNotUsed() = test {
-        val time = TestTimeSource()
-        val fetches = AtomicInteger()
-        val cache = CatalogCache(fetch = { fetches.incrementAndGet(); old }, scope = scope, timeSource = time)
-        cache.get()
-        time += GatewayCatalog.REFRESH_INTERVAL * 100
-        Thread.sleep(100)
-        assertEquals(1, fetches.get())
-    }
-
-    @Test
-    fun aFetchThatFailsWithSomethingElseIsANetworkError() = test {
-        val cache = CatalogCache(fetch = { throw IllegalStateException("boom") }, scope = scope)
-        val error = assertFailsWith<NetworkException> { cache.get() }
-        assertIs<IllegalStateException>(error.cause)
-    }
-
-    @Test
-    fun closingEndsAFetchAndItsWaiters() = test {
-        val own = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        val started = CompletableDeferred<Unit>()
-        val cache = CatalogCache(
-            fetch = {
-                started.complete(Unit)
-                CompletableDeferred<Catalog>().await()
-            },
-            scope = own,
-        )
-        val waiter = async(Dispatchers.IO) { runCatching { cache.get() } }
-        started.await()
-        own.cancel()
-        assertIs<ConfigurationException>(waiter.await().exceptionOrNull())
-        // And a use after that does not wait for a fetch that cannot run.
-        assertFailsWith<ConfigurationException> { cache.get() }
     }
 }

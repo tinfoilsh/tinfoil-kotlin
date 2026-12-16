@@ -43,6 +43,8 @@ import sh.tinfoil.testing.failingMlKemCheck
 import sh.tinfoil.testing.facts
 import sh.tinfoil.testing.fingerprint
 import sh.tinfoil.testing.lengthPrefixed
+import sh.tinfoil.testing.sentCacheMembers
+import sh.tinfoil.testing.sentCacheSecret
 import sh.tinfoil.testing.verification
 import java.io.IOException
 import java.io.InterruptedIOException
@@ -800,7 +802,7 @@ class EhbpClientTest {
     }
 
     @Test
-    fun aRouterClientAddsTheUserCacheSecretBeforeTheBodyIsSealed() = test {
+    fun aRouterClientScopesTheBodyBeforeItIsSealed() = test {
         val client = enclave.router(transport = Transport.Ehbp(proxyUrl), userCacheSecret = CACHE_SECRET)
 
         val chat = Request.Builder().url(client.baseUrl.resolve("v1/chat/completions")!!)
@@ -808,8 +810,8 @@ class EhbpClientTest {
         client.execute(chat).close()
 
         val received = atProxy.received.single()
-        assertEquals("""{"model":"m","prompt":"$MARKER","user_cache_secret":"$CACHE_SECRET"}""", received.text)
-        assertFalse(received.wire.containsText(CACHE_SECRET), "the proxy saw the cache secret")
+        assertEquals("""{"model":"m","prompt":"$MARKER",${sentCacheMembers(CACHE_SECRET)}}""", received.text)
+        assertFalse(received.wire.containsText(sentCacheSecret(CACHE_SECRET)), "the proxy saw what the body carries for the cache secret")
         assertFalse(received.wire.containsText("user_cache_secret"), "the proxy saw the body's plaintext")
         assertFalse(received.wire.containsText(MARKER))
     }

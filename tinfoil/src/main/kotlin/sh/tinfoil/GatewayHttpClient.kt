@@ -23,10 +23,21 @@ import java.io.IOException
  * removed in a later release.**
  *
  * The gateway is not trusted with what a request says. Before a request is
- * sent, the client picks a replica of its model, verifies that replica's
- * attestation, and seals the request's body to the HPKE key that the
- * verification endorses, as [Transport.Ehbp] does; the response's body
- * is sealed in turn. The gateway forwards what it cannot read.
+ * sent, the client verifies the attestation of a replica of its model, and
+ * seals the request's body to the HPKE key that the verification endorses,
+ * as [Transport.Ehbp] does; the response's body is sealed in turn. The
+ * gateway forwards what it cannot read.
+ *
+ * The gateway selects the replica. A request that the client remembers no
+ * replica for asks the gateway for one, and the gateway answers with the
+ * replica's attestation document and the label that it names the replica
+ * by. The client verifies that document under its own policy before it
+ * seals anything, and remembers the replica for the request's model and
+ * its cache hints, which a later turn of the same conversation shares. No
+ * credential is part of what it remembers.
+ * A label is never resolved or connected to. With [GatewayOptions.catalog],
+ * the client chooses among the replicas that the catalog lists instead,
+ * and the gateway is not asked.
  *
  * What the gateway does see is everything that is not a body: the method,
  * the URL and the headers of every request, the API key among them, the
@@ -37,12 +48,15 @@ import java.io.IOException
  *
  * The client serves the models that it has a [ModelPin] for: a model's
  * replicas are verified against its pin, under the pin's trust policy, and
- * the gateway's catalog must name the pin's project, or the repository of a
- * deprecated repository pin, for the model. A model without a pin is
- * served only from the `tinfoil-inference` config registry project that the
- * catalog names for it, which its replicas are verified against. A request for any other model, one that the catalog
- * lists included, fails with a [ConfigurationException] before any replica
- * is contacted.
+ * the gateway, or the catalog, must name the pin's project, or the
+ * repository of a deprecated repository pin, for the model. A model without
+ * a pin is served only from the `tinfoil-inference` config registry project
+ * that the gateway, or the catalog, names for it, which its replicas are
+ * verified against. A request for any other model fails with a
+ * [ConfigurationException] before anything is sealed. A model that the
+ * gateway refuses to select a replica for, such as one that it does not
+ * serve, is another matter: the gateway's answer is then the request's
+ * response, as [execute] describes.
  *
  * Send requests with [execute], or hand the client, which is an OkHttp
  * [Call.Factory], to a library that is built on OkHttp.
@@ -67,8 +81,8 @@ public class GatewayHttpClient private constructor(
 
     /**
      * Returns one entry for each replica that the client has tried to
-     * verify and still keeps, failed replicas included, sorted by host,
-     * without any I/O. An entry's [current][ReplicaVerification.current]
+     * verify and still keeps, failed replicas included, sorted by host or
+     * label, without any I/O. An entry's [current][ReplicaVerification.current]
      * follows the rule of [EnclaveHttpClient.currentVerification] for that
      * replica: the report of the verification that its requests are sent
      * under now, while it is fresh and has not been withdrawn, and null
@@ -81,39 +95,24 @@ public class GatewayHttpClient private constructor(
     public fun replicas(): List<ReplicaVerification> = router.replicaVerifications
 
     /**
-     * The models that the client serves: those of the gateway's catalog
-     * that the client has pins for, whose project or repository the catalog
-     * names, and those without a pin that the catalog names a
-     * `tinfoil-inference` project for, sorted. No replica is verified for this, so a model that
-     * is listed can still fail to verify.
-     *
-     * The catalog is fetched again if the last fetch is more than 10
-     * seconds old; a fetch that fails keeps the last catalog, so only the
-     * first fetch can fail this. It is safe to call from the main thread.
-     *
-     * @throws ConfigurationException if the client is closed.
-     * @throws NetworkException if there is no catalog yet and it cannot be
-     *   fetched.
-     */
-    @Throws(IOException::class, CancellationException::class)
-    public suspend fun models(): List<String> = router.models()
-
-    /**
      * Returns the report of a verification, valid now, of a replica that
      * serves [model], verifying a replica first only if that is needed.
-     * Replicas are tried in an order that is fixed for the model, so
-     * calling this again returns the same replica's report while it stays
-     * valid. A request for the model may still go to another replica, which
-     * is verified in the same way before anything is sealed to it. It is
-     * safe to call from the main thread.
+     * The replica is one that the gateway selects without a credential or
+     * cache hints, since no request asks for it: the gateway is asked the
+     * first time, and that replica's report is returned while it stays
+     * valid. With [GatewayOptions.catalog], replicas are tried in the order
+     * of the model's entry. A request for the model may still go to
+     * another replica, which is verified in the same way before anything
+     * is sealed to it. It is safe to call from the main thread.
      *
      * @throws ConfigurationException if the client is closed or does not
-     *   serve [model]: the catalog has no usable entry for it.
-     * @throws NetworkException if no replica's attestation document can be
-     *   fetched.
+     *   serve [model]: the gateway does not serve it, or names no usable
+     *   project or repository for it.
+     * @throws NetworkException if the gateway cannot be asked for a
+     *   replica, or no replica's attestation document can be fetched.
      * @throws AttestationException if no replica of the model is to be
-     *   trusted, or the catalog names another project or repository for the
-     *   model than its pin does.
+     *   trusted, or the gateway names another project or repository for
+     *   the model than its pin does.
      */
     @Throws(IOException::class, CancellationException::class)
     public suspend fun ensureVerified(model: String): VerificationReport = router.ensureVerified(model)
@@ -121,13 +120,14 @@ public class GatewayHttpClient private constructor(
     /**
      * Verifies again the replica that [ensureVerified] would return for
      * [model], even if its verification is still valid, and returns the new
-     * report. It tries the model's replicas in the order that
-     * [ensureVerified] tries them, verifying each again, and stops at the
-     * first that passes. Each failure follows the rule that
+     * report. It tries the model's replicas as [ensureVerified] tries them,
+     * verifying each again, and stops at the first that passes. Each
+     * failure follows the rule that
      * [EnclaveHttpClient.reverify] describes, for its replica: an
      * [AttestationException] withdraws the replica's verification, so this
-     * moves on to the next replica, as [ensureVerified] then does, and
-     * passes over a replica that had no verification in the same way. A
+     * moves on to the next replica, which the gateway is asked for, at most
+     * 3 times, unless a catalog lists it, as [ensureVerified] then does,
+     * and passes over a replica that had no verification in the same way. A
      * failure of any other kind, such as a [NetworkException], keeps the
      * replica's verification while it is valid, and requests for [model]
      * still go to that replica, so this stops there and throws that
@@ -136,13 +136,14 @@ public class GatewayHttpClient private constructor(
      * are not verified. It is safe to call from the main thread.
      *
      * @throws ConfigurationException if the client is closed or does not
-     *   serve [model]: the catalog has no usable entry for it, which is
-     *   checked before any replica is verified.
-     * @throws NetworkException as described above, or if the catalog
-     *   cannot be fetched.
+     *   serve [model]: the gateway does not serve it, or names no usable
+     *   project or repository for it, which is checked before any replica
+     *   is verified.
+     * @throws NetworkException as described above, or if the gateway
+     *   cannot be asked for a replica.
      * @throws AttestationException if no replica of the model is to be
-     *   trusted, or the catalog names another project or repository for the
-     *   model than its pin does.
+     *   trusted, or the gateway names another project or repository for
+     *   the model than its pin does.
      */
     @Throws(IOException::class, CancellationException::class)
     public suspend fun reverify(model: String): VerificationReport = router.reverify(model)
@@ -157,7 +158,10 @@ public class GatewayHttpClient private constructor(
      *
      * The request must be on [baseUrl]'s origin, without credentials in its
      * URL and without a `Host` header, an `Ehbp-` header or
-     * `X-Tinfoil-Enclave-Url`. Redirects are not followed.
+     * `X-Tinfoil-Enclave-Url`. Redirects are not followed. Every request
+     * that the client sends to the gateway carries the SDK's name and its
+     * version, in `Tinfoil-SDK` and `Tinfoil-SDK-Version`, in place of what
+     * the caller wrote for either.
      *
      * **The model.** A request names its model in one of three ways: the
      * `model` member of a JSON object body, when it is a `POST` with the
@@ -165,8 +169,16 @@ public class GatewayHttpClient private constructor(
      * `multipart/form-data` upload; or the header `X-Tinfoil-Model`, which
      * wins over both and which every other request needs. The client copies
      * the name into that header for the gateway. A request that names no
-     * model, such as `GET /v1/models`, is refused before anything is looked
-     * up for it: use [models].
+     * model is refused before anything is looked up for it, but for the
+     * one below.
+     *
+     * **The model list.** A `GET` without a body whose path ends with
+     * `/models` asks for the model list, which the gateway answers itself.
+     * It names no model and has nothing to seal, so it is sent to the gateway as it is: no
+     * header is added to it but those two, nothing is sealed, and no replica is selected
+     * or verified. The gateway's response is returned as it is. The list
+     * is not attested, and nothing depends on it: a model that it lists is
+     * verified like any other when a request names it.
      *
      * To find the model, a JSON body is read into memory here, before
      * anything is sent, and so is an upload that has no `X-Tinfoil-Model`
@@ -197,30 +209,43 @@ public class GatewayHttpClient private constructor(
      * **The prompt cache.** On a `POST` with the content type
      * `application/json` whose path ends in `/chat/completions`,
      * `/completions` or `/responses` and whose body is a JSON object, the
-     * member `user_cache_secret` is removed from the body, and `cache_salt`
-     * is set to a salt that is derived on this device from that secret, or
-     * from the client's when the body has none or an empty one, and from
-     * the request's bearer token. On those requests no secret leaves the
-     * device. The header `X-Tinfoil-Cache-Prefix`, which the gateway reads
-     * to keep a conversation on one replica, is set to a keyed hash of the
-     * start of the prompt. These edits rewrite only those members in the
-     * body's text: every other byte is sent as it was given, so a number
-     * keeps all its digits.
+     * members `user_cache_secret` and `cache_salt` are set to two values
+     * that are derived on this device from the client's cache secret, or
+     * from the body's own `user_cache_secret` when that is a non-empty
+     * string, in place of what the caller wrote for either. On those
+     * requests no secret leaves the device, and no credential enters what
+     * does. The header `X-Tinfoil-Cache-Hints`, which the gateway reads to
+     * keep a conversation on one replica, is set to keyed tokens, under a
+     * key that is derived from the same secret, of the body's
+     * `prompt_cache_key`, of the start of its tools, of its system message
+     * and of its first user message, and of that whole message, with the
+     * size of the body. A token is left out when the body has nothing for
+     * it. These edits rewrite only those two members in the body's text:
+     * every other byte is sent as it was given, so a number keeps all its
+     * digits.
      *
      * Every other request is sealed and sent as it was given, without a
      * cache scope: any other path, method or content type, and a JSON body
-     * that is not an object. The client's own secret is never added to
-     * such a request. A `user_cache_secret` member that the caller put in
-     * such a body is not removed: it is sent as written, inside the sealed
-     * body, to the verified replica and to no one else.
+     * that is not an object. Nothing that is derived from the client's
+     * secret is added to such a request. A `user_cache_secret` member that
+     * the caller put in such a body is not changed: it is sent as written,
+     * inside the sealed body, to the verified replica and to no one else.
      *
-     * **Replicas.** The model's replicas are tried in an order that the
-     * cache prefix fixes, or in a random order for a request without one,
-     * and the first that verifies is used; one that cannot be verified, or
-     * that the client's verification check rejects, is passed over, for at
-     * most 16 replicas. If the gateway answers that it routed the request
+     * **Replicas.** The client remembers one replica for each model and
+     * each value of the cache hints without the size of the body, for the
+     * 1024 that it used last, and for the model alone for a request without
+     * hints. The remembered replica is used while it verifies, and is
+     * forgotten when it no longer does. A request that none is remembered
+     * for asks the gateway for one: the request for
+     * it carries the model, the `Authorization` header and the cache
+     * hints, and a replica that cannot be verified, or that the client's
+     * verification check rejects, is left out of the next answer, for at
+     * most 3 answers. With [GatewayOptions.catalog], the hosts of the
+     * model's entry are tried instead, in a random order, and at most
+     * 16 of them. If the gateway answers that it routed the request
      * to another replica, which cannot open it, that replica is verified in
-     * the same way and the request is sealed to it and sent again, up to 3
+     * the same way, is remembered in place of the first, and the request is
+     * sealed to it and sent again, up to 3
      * times; and a request is sent once more after a replica turns out not
      * to hold its attested key and has been verified again. So one call can
      * send a request up to 8 times, each time sealed to a replica that
@@ -231,19 +256,27 @@ public class GatewayHttpClient private constructor(
      * The client keeps the verifications and the connections of the 256
      * replicas that it used last, and of any other that is in use: a
      * replica is in use until the response of every request to it is
-     * closed, so close each response.
+     * closed, so close each response. A replica that it lets go is
+     * forgotten for every request, and is verified again before it is used
+     * again.
      *
      * A response without a body of its own to seal is not authenticated:
      * an error status that the gateway answers by itself is returned as it
-     * is.
+     * is. So is the gateway's refusal to select a replica for the request,
+     * such as a `404` for a model that it does not serve or a `503` for one
+     * without a healthy replica: its answer is the request's response, with
+     * its status, headers and body, and nothing is verified or sealed. If a
+     * replica that it selected for the request failed verification before,
+     * the request fails with that failure instead.
      *
      * @throws ConfigurationException for a request that is refused, a
      *   model that the client does not serve, and a closed client.
-     * @throws NetworkException if no replica's attestation document can be
-     *   fetched, or the gateway keeps routing the request away from the
-     *   replica that it was sealed to.
+     * @throws NetworkException if the gateway cannot be asked for a
+     *   replica, no replica's attestation document can be fetched, or the
+     *   gateway keeps routing the request away from the replica that it
+     *   was sealed to.
      * @throws AttestationException if no replica of the model is to be
-     *   trusted, the catalog names another project or repository for the
+     *   trusted, the gateway names another project or repository for the
      *   model than its pin does, or the replica does not hold the verified
      *   key.
      * @throws IOException for any other failure to exchange the request,
@@ -267,8 +300,8 @@ public class GatewayHttpClient private constructor(
      * Prepares [request] as a call that follows the rules of [execute], for
      * code that is written against OkHttp. Nothing is checked or sent until
      * the call is executed or enqueued; the call's failures are
-     * [IOException]s, and its timeout spans everything from the fetch of
-     * the catalog to the last byte of the response body. A blocking
+     * [IOException]s, and its timeout spans everything from the choice of
+     * a replica to the last byte of the response body. A blocking
      * [Call.execute] blocks its thread for all of that, so it is never for
      * the main thread.
      */
@@ -300,9 +333,9 @@ public class GatewayHttpClient private constructor(
         public val DEFAULT_URL: String = GatewayRouter.DEFAULT_URL
 
         /**
-         * Creates a client for the gateway and fetches the gateway's
-         * catalog before this returns, so that a gateway that cannot be
-         * reached fails here and not at the first request.
+         * Creates a client for the gateway, without any network I/O: a
+         * model's replica is selected and verified when a request first
+         * needs it, so a gateway that cannot be reached fails there.
          *
          * Everything is an option, set in the block that [options] is and
          * described by [GatewayOptions]:
@@ -313,25 +346,20 @@ public class GatewayHttpClient private constructor(
          * }
          * ```
          *
-         * Every option is checked before any network I/O. No replica is
-         * verified here: a model's replicas are verified when a request
-         * first needs them, so the pins may name models that the catalog
-         * does not list, and a request for such a model fails.
+         * Every option is checked here. The pins may name models that the
+         * gateway does not serve, and a request for such a model fails.
          *
          * It is safe to call from the main thread. [options] runs once, on
          * the calling thread, before anything else, and what it set is
          * copied as it returns; what it throws is thrown from here as it
-         * is, and nothing is contacted. The options are then checked, which
-         * loads the native verifier library the first time, and everything
-         * is fetched on background threads. A caller that is cancelled just
-         * as the client is made does not receive it, and the client is
-         * closed.
+         * is. The options are then checked, which loads the native
+         * verifier library the first time, on a background thread. A
+         * caller that is cancelled just as the client is made does not
+         * receive it, and the client is closed.
          *
          * @param options Sets the options; see [GatewayOptions]. Without
          *   it, every option has its default.
          * @throws ConfigurationException if an option is invalid.
-         * @throws NetworkException if the catalog cannot be fetched or
-         *   read.
          */
         @Throws(IOException::class, CancellationException::class)
         public suspend fun create(options: GatewayOptions.() -> Unit = {}): GatewayHttpClient =
@@ -345,24 +373,15 @@ public class GatewayHttpClient private constructor(
         /** [create] with options that were read already. */
         @JvmSynthetic
         internal suspend fun create(settings: GatewaySettings, internals: Internals): GatewayHttpClient = Background.creating {
-            // Checking the options, which calls into the verifier library,
-            // and everything after it run on a background thread, so that
-            // any thread may call this.
-            val client = unverified(settings, internals)
-            try {
-                // Reads the catalog, which is the fetch of it when the
-                // caller supplied none.
-                client.router.models()
-            } catch (e: Throwable) {
-                client.close()
-                throw e
-            }
-            return@creating client
+            // Checking the options calls into the verifier library, so it
+            // runs on a background thread, so that any thread may call
+            // this.
+            unverified(settings, internals)
         }
 
         /**
-         * A client that is checked but has fetched no catalog. Every
-         * option is checked here, and nothing here performs I/O.
+         * A client with every option checked, on the calling thread.
+         * Nothing here performs I/O.
          */
         @JvmSynthetic
         internal fun unverified(settings: GatewaySettings, internals: Internals): GatewayHttpClient = GatewayHttpClient(
@@ -380,7 +399,9 @@ public class GatewayHttpClient private constructor(
          * routed to: those whose replicas run a repository of Tinfoil's,
          * `tinfoilsh/<name>`, or a config registry project of Tinfoil's
          * model enclaves, `tinfoil-inference/<name>`, named without a tag,
-         * a revision or a digest, and that have at least one replica.
+         * a revision or a digest, and that have at least one replica. A
+         * client fetches no catalog by itself: this is for a caller that
+         * chooses replicas with [GatewayOptions.catalog].
          *
          * The catalog is fetched over HTTPS only, redirects included,
          * within 10 seconds and 2 MiB, and it is not trusted: it says where

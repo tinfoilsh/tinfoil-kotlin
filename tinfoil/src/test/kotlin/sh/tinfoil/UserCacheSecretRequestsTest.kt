@@ -12,6 +12,9 @@ import okio.BufferedSink
 import sh.tinfoil.internal.transport.UserCacheSecret
 import sh.tinfoil.testing.TestEnclave
 import sh.tinfoil.testing.fingerprint
+import sh.tinfoil.testing.sentCacheMembers
+import sh.tinfoil.testing.sentCacheSalt
+import sh.tinfoil.testing.sentCacheSecret
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.AfterTest
@@ -43,7 +46,7 @@ class UserCacheSecretRequestsTest {
     private fun chat(text: String): Request = chat(text.toRequestBody(json))
 
     @Test
-    fun theSecretArrivesInTheBodyAndNothingElseChanges() = test {
+    fun whatIsDerivedFromTheSecretArrivesInTheBodyAndNothingElseChanges() = test {
         val client = enclave.router(userCacheSecret = secret)
         val text = """{"model":"m", "seed":18446744073709551617,"messages":[{"role":"user","content":"hi"}] }"""
         enclave.server.enqueue(MockResponse().setBody("ok"))
@@ -52,7 +55,8 @@ class UserCacheSecretRequestsTest {
         client.execute(chat(text).newBuilder().header("Content-Length", "5").build()).close()
         client.newCall(chat(text)).execute().close()
 
-        val expected = text.dropLast(1) + ""","user_cache_secret":"$secret"}"""
+        val expected = text.dropLast(1) + """,${sentCacheMembers(secret)}}"""
+        assertFalse(expected.contains(secret), "the secret itself is not sent")
         repeat(2) {
             val received = enclave.server.takeRequest()
             assertEquals(expected, received.body.readUtf8())
@@ -65,7 +69,10 @@ class UserCacheSecretRequestsTest {
     @Test
     fun anEnclaveClientSendsBodiesAsTheyAre() = test {
         val client = enclave.client()
-        val bodies = listOf("""{"model":"m"}""", """{"model":"m","user_cache_secret":""}""", """{"user_cache_secret":"its-own"}""")
+        val bodies = listOf(
+            """{"model":"m"}""", """{"model":"m","user_cache_secret":""}""", """{"user_cache_secret":"its-own"}""",
+            """{"model":"m","cache_salt":"its-own"}""",
+        )
         for (body in bodies) {
             enclave.server.enqueue(MockResponse())
             client.execute(chat(body)).close()
@@ -84,7 +91,10 @@ class UserCacheSecretRequestsTest {
         for (client in clients) {
             enclave.server.enqueue(MockResponse())
             client.execute(chat("""{"model":"m","user_cache_secret":""}""")).close()
-            assertEquals("""{"model":"m","user_cache_secret":"$generated"}""", enclave.server.takeRequest().body.readUtf8())
+            assertEquals(
+                """{"model":"m","user_cache_secret":"${sentCacheSecret(generated)}","cache_salt":"${sentCacheSalt(generated)}"}""",
+                enclave.server.takeRequest().body.readUtf8(),
+            )
         }
     }
 
@@ -118,15 +128,37 @@ class UserCacheSecretRequestsTest {
         val client = enclave.router(internals = enclave.routerInternals(processSecret = process))
         enclave.server.enqueue(MockResponse())
         client.execute(chat("""{"model":"m"}""")).close()
-        assertEquals("""{"model":"m","user_cache_secret":"${"01".repeat(32)}"}""", enclave.server.takeRequest().body.readUtf8())
+        assertEquals("""{"model":"m",${sentCacheMembers("01".repeat(32))}}""", enclave.server.takeRequest().body.readUtf8())
     }
 
     @Test
-    fun theRequestsOwnSecretAndOtherEndpointsAreLeftAlone() = test {
+    fun aSecretOfTheRequestsOwnAndASaltOfTheCallersAreReplaced() = test {
+        val client = enclave.router(userCacheSecret = secret)
+        val replaced = mapOf(
+            // A secret in the body is the one that both values are derived from.
+            """{"model":"m","user_cache_secret":"per-user"}""" to
+                """{"model":"m","user_cache_secret":"${sentCacheSecret("per-user")}","cache_salt":"${sentCacheSalt("per-user")}"}""",
+            """{"cache_salt":"the-callers","model":"m"}""" to
+                """{"cache_salt":"${sentCacheSalt(secret)}","model":"m","user_cache_secret":"${sentCacheSecret(secret)}"}""",
+            """{"user_cache_secret":7,"cache_salt":null}""" to
+                """{"user_cache_secret":"${sentCacheSecret(secret)}","cache_salt":"${sentCacheSalt(secret)}"}""",
+        )
+        for ((body, expected) in replaced) {
+            enclave.server.enqueue(MockResponse())
+            client.execute(chat(body)).close()
+
+            val received = enclave.server.takeRequest().body.readUtf8()
+            assertEquals(expected, received)
+            assertFalse(received.contains("per-user") || received.contains("the-callers") || received.contains(secret), received)
+        }
+    }
+
+    @Test
+    fun aBodyThatRepeatsAMemberAndOtherEndpointsAreLeftAlone() = test {
         val client = enclave.router(userCacheSecret = secret)
         val untouched = listOf(
-            chat("""{"model":"m","user_cache_secret":"per-user"}"""),
             chat("""{"user_cache_secret":"","user_cache_secret":""}"""),
+            chat("""{"cache_salt":"a","cache_salt":"a"}"""),
             chat("""{"model":"m"} trailing"""),
             chat("""{"input":"x"}""".toRequestBody(json), "/v1/embeddings"),
             chat("--boundary\r\n\r\n{}\r\n--boundary--".toRequestBody("multipart/form-data; boundary=boundary".toMediaType())),
@@ -163,12 +195,12 @@ class UserCacheSecretRequestsTest {
 
         assertEquals(2, enclave.fetches, "the enclave was verified again")
         assertEquals(1, enclave.server.requestCount)
-        assertEquals("""{"model":"m","user_cache_secret":"$secret"}""", enclave.server.takeRequest().body.readUtf8())
+        assertEquals("""{"model":"m",${sentCacheMembers(secret)}}""", enclave.server.takeRequest().body.readUtf8())
         assertEquals(1, writes.get(), "the caller's body was read once, and both attempts used what was read")
     }
 
     @Test
-    fun aBodyThatCanBeSentOnlyOnceIsGivenTheSecretButNeverSentTwice() = test {
+    fun aBodyThatCanBeSentOnlyOnceIsScopedButNeverSentTwice() = test {
         val stale = enclave.authority.issue().fingerprint
         val endorsements = ArrayDeque(listOf(enclave.certificate.fingerprint, stale, enclave.certificate.fingerprint))
         enclave.endorsed = { endorsements.removeFirst() }
@@ -189,7 +221,7 @@ class UserCacheSecretRequestsTest {
 
         enclave.server.enqueue(MockResponse())
         client.execute(chat(oneShot())).close()
-        assertEquals("""{"model":"m","user_cache_secret":"$secret"}""", enclave.server.takeRequest().body.readUtf8())
+        assertEquals("""{"model":"m",${sentCacheMembers(secret)}}""", enclave.server.takeRequest().body.readUtf8())
         assertEquals(1, writes.get())
 
         // Under a verification whose key the enclave does not hold, the
@@ -203,7 +235,7 @@ class UserCacheSecretRequestsTest {
     }
 
     @Test
-    fun aRequestThatTheHttpClientSendsAgainCarriesTheSecretBothTimes() = test {
+    fun aRequestThatTheHttpClientSendsAgainCarriesItsScopeBothTimes() = test {
         val client = enclave.router(userCacheSecret = secret)
         enclave.server.enqueue(MockResponse().setResponseCode(503).setHeader("Retry-After", "0"))
         enclave.server.enqueue(MockResponse().setBody("ok"))
@@ -211,12 +243,12 @@ class UserCacheSecretRequestsTest {
         client.execute(chat("""{"model":"m"}""")).use { assertEquals(200, it.code) }
 
         repeat(2) {
-            assertEquals("""{"model":"m","user_cache_secret":"$secret"}""", enclave.server.takeRequest().body.readUtf8())
+            assertEquals("""{"model":"m",${sentCacheMembers(secret)}}""", enclave.server.takeRequest().body.readUtf8())
         }
     }
 
     @Test
-    fun aStreamOfUnknownLengthIsGivenTheSecretAndSentOnce() = test {
+    fun aStreamOfUnknownLengthIsScopedAndSentOnce() = test {
         val client = enclave.router(userCacheSecret = secret)
         val writes = AtomicInteger()
         val stream = object : RequestBody() {
@@ -234,7 +266,7 @@ class UserCacheSecretRequestsTest {
         client.execute(chat(stream)).close()
 
         val received = enclave.server.takeRequest()
-        assertEquals("""{"model":"m","stream":true,"user_cache_secret":"$secret"}""", received.body.readUtf8())
+        assertEquals("""{"model":"m","stream":true,${sentCacheMembers(secret)}}""", received.body.readUtf8())
         assertEquals(1, writes.get())
         assertEquals(1, enclave.server.requestCount)
     }

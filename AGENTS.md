@@ -151,19 +151,28 @@ A task that is named without a module runs in both modules; `:tinfoil:` or
   discovery with the fallback, unless it is the caller's cancellation. A timeout of the SDK's own
   is never left to pass for the caller's cancellation. Relay URLs follow
   the rules for proxy URLs and are checked when the relay is made.
-- A request body is changed only to add the user cache secret, on the
-  router route, or to replace it with the cache salt, on the gateway route, by rewriting those
+- A request body is changed only to set the cache secret and the cache salt
+  that are derived from the user cache secret, on the
+  router route and on the gateway route, by rewriting those
   members in the text of a body that a strict JSON scanner accepts as one
   object; every other byte is the caller's. The enclave client never
   changes a body. On the router route, a body that the scanner does not
   accept is sent unchanged; on the
   gateway route, a JSON body that is not strictly one JSON value is refused.
-- The gateway and its catalog are untrusted: they only propose replicas.
+- The gateway, what it answers when it selects a replica, and a caller's
+  catalog are untrusted: they only propose replicas, by a host or a label
+  that is never resolved or connected to. A client is created without
+  network I/O and fetches no catalog by itself: the gateway selects the
+  replica of a request that the client remembers none for, and its answer
+  is read as a catalog's entry is. What the client remembers a replica by is
+  a request's model and its cache hints, never a credential.
+  The request that asks for it carries the caller's credential, so it goes
+  to the gateway alone, and no redirect of it is followed.
   A client serves the models that it has pins for, and a model without a
-  pin only from the project that the catalog names for it as a bare
-  `tinfoil-inference/` name; the SDK fixes that namespace, and no option
+  pin only from the project that the gateway or the catalog names for it as
+  a bare `tinfoil-inference/` name; the SDK fixes that namespace, and no option
   names another. Each replica is verified, before a body is sealed to it,
-  against its model's pin, whose project the catalog must name as a bare
+  against its model's pin, whose project the gateway or the catalog must name as a bare
   `tinfoil-inference/` name, or whose repository it must name as a bare
   `tinfoilsh/` name for a deprecated repository pin, or against that
   project alone for a model without a pin, and a body is sealed only to
@@ -173,9 +182,14 @@ A task that is named without a module runs in both modules; `:tinfoil:` or
   recurses on its input. The client routes on the same model that the server will
   read: a body or an upload in which two parsers could find different
   models is refused, not interpreted, and a request that names no model is
-  refused before the catalog is read. The client's cache secret never
-  leaves the device on this route; only the salt that is derived from it
-  does.
+  refused before a replica is looked for. The one exception is a `GET`
+  without a body for the model list, which the gateway answers itself: it is sent to the
+  gateway as it is, with nothing sealed and no header added but the SDK's
+  name and version, which every request to the gateway carries, on connections
+  that follow no redirect, and nothing depends on its answer. The client's cache secret never
+  leaves the device; only the values that are derived from it do, in the
+  body and in the cache hints, and no credential or model enters any of
+  them.
 - Every export of the gateway route carries `@ExperimentalTinfoilApi`, its
   KDoc says that it may change or be removed, and `ExperimentalApiTest`
   of its module lists it. Experimental classes stay in the API dumps.

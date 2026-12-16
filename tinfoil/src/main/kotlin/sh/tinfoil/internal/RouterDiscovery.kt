@@ -215,10 +215,11 @@ internal class RouterDiscovery(
          * under it, with [nonce] in lowercase hex and, when [exclude] is not
          * empty, the excluded hosts, each encoded as a query value, joined
          * by commas. A nonce of another size than the verifier's is a
-         * [ConfigurationException].
+         * [ConfigurationException]. [path] is the endpoint's path, for
+         * another endpoint that takes the same query.
          */
         @Throws(ConfigurationException::class)
-        fun url(base: HttpUrl, nonce: ByteArray, exclude: List<String>): HttpUrl {
+        fun url(base: HttpUrl, nonce: ByteArray, exclude: List<String>, path: String = PATH): HttpUrl {
             if (nonce.size != GoAttestationVerifier.NONCE_SIZE) {
                 throw ConfigurationException("nonce must be ${GoAttestationVerifier.NONCE_SIZE} bytes, got ${nonce.size}")
             }
@@ -229,7 +230,7 @@ internal class RouterDiscovery(
                 }
             }
             return base.newBuilder()
-                .encodedPath(base.encodedPath + PATH)
+                .encodedPath(base.encodedPath + path)
                 .encodedQuery(query)
                 .build()
         }
