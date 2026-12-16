@@ -7,6 +7,7 @@ import okhttp3.RequestBody
 import sh.tinfoil.ConfigurationException
 import sh.tinfoil.internal.transport.HeldBody
 import sh.tinfoil.internal.transport.JsonObjectText
+import sh.tinfoil.internal.transport.Span
 import sh.tinfoil.internal.transport.Splice
 import sh.tinfoil.internal.transport.UserCacheSecret
 import java.io.IOException

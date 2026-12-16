@@ -18,6 +18,7 @@ import sh.tinfoil.internal.EnclaveConnection
 import sh.tinfoil.internal.Internals
 import sh.tinfoil.internal.RouterDiscovery
 import sh.tinfoil.internal.transport.HttpSettings
+import sh.tinfoil.internal.transport.UserCacheSecret
 import sh.tinfoil.internal.verification.DocumentFetcher
 import sh.tinfoil.internal.verification.AttestationVerifier
 import sh.tinfoil.testing.FakeVerifier
@@ -33,6 +34,9 @@ import sh.tinfoil.testing.TestClock
 import sh.tinfoil.testing.awaitUntil
 import sh.tinfoil.testing.facts
 import sh.tinfoil.testing.rejection
+import sh.tinfoil.testing.sentCacheMembers
+import sh.tinfoil.testing.sentCacheSalt
+import sh.tinfoil.testing.sentCacheSecret
 import sh.tinfoil.testing.fingerprint
 import sh.tinfoil.testing.httpsServer
 import sh.tinfoil.testing.verification
@@ -879,9 +883,9 @@ class RouterHttpClientTest {
         assertEquals("sealed by ${second.host}", recoverable.response.use { it.body!!.string() })
         assertNotNull(recoverable.recoveryToken)
         val received = second.sealing.received.single()
-        assertEquals("""{"prompt":"plaintext-marker-0c77d1","user_cache_secret":"cache-secret-91ab3e"}""", received.text)
+        assertEquals("""{"prompt":"plaintext-marker-0c77d1",${sentCacheMembers("cache-secret-91ab3e")}}""", received.text)
         assertFalse(received.wire.containsText("plaintext-marker-0c77d1"))
-        assertFalse(received.wire.containsText("cache-secret-91ab3e"))
+        assertFalse(received.wire.containsText(sentCacheSecret("cache-secret-91ab3e")), "what is derived from the secret is sealed too")
         assertNull(received.request.getHeader(ENCLAVE_URL_HEADER))
         assertEquals(0, first.requests.size + fallback.requests.size)
     }
@@ -1386,11 +1390,13 @@ class RouterHttpClientTest {
         val bodies = router.requests.map { it.body.clone().readUtf8() }
         val secrets = router.requests.map { secretOf(it) }
         assertEquals(3, secrets.size)
-        val secret = assertNotNull(secrets.first())
+        // What is sent is derived from the process's secret, which is not sent.
+        val secret = UserCacheSecret.PROCESS.get().value
         assertTrue(Regex("[0-9a-f]{64}").matches(secret), "256 random bits in hex")
-        assertEquals(listOf(secret, secret, secret), secrets, "one secret for every client in the process")
-        assertEquals("""{"model":"m","n":9007199254740993,"user_cache_secret":"$secret"}""", bodies[0])
-        assertEquals("""{"user_cache_secret":"$secret"}""", bodies[2])
+        assertEquals(List(3) { sentCacheSecret(secret) }, secrets, "one secret for every client in the process")
+        assertEquals("""{"model":"m","n":9007199254740993,${sentCacheMembers(secret)}}""", bodies[0])
+        assertEquals("""{"user_cache_secret":"${sentCacheSecret(secret)}","cache_salt":"${sentCacheSalt(secret)}"}""", bodies[2])
+        assertFalse(bodies.any { it.contains(secret) })
 
         // Nothing that the client says about itself or its failures holds it.
         failures += assertFailsWith<ConfigurationException> {
@@ -1406,7 +1412,7 @@ class RouterHttpClientTest {
     }
 
     @Test
-    fun aGivenSecretIsUsedAsItIsAndARequestsOwnSecretWins() = test {
+    fun aGivenSecretScopesTheClientsRequestsAndARequestsOwnSecretWins() = test {
         val router = Router()
         serveRouters(router)
         val client = client(userCacheSecret = "tenant \"A\"")
@@ -1418,8 +1424,8 @@ class RouterHttpClientTest {
         val bodies = router.requests.map { it.body.readUtf8() }
         assertEquals(
             listOf(
-                """{"model":"m","user_cache_secret":"tenant \"A\""}""",
-                """{"model":"m","user_cache_secret":"end-user-7"}""",
+                """{"model":"m",${sentCacheMembers("tenant \"A\"")}}""",
+                """{"model":"m","user_cache_secret":"${sentCacheSecret("end-user-7")}","cache_salt":"${sentCacheSalt("end-user-7")}"}""",
                 """{"input":"x"}""",
             ),
             bodies,
@@ -1427,13 +1433,13 @@ class RouterHttpClientTest {
     }
 
     @Test
-    fun theFallbackRouterIsGivenTheSecretToo() = test {
+    fun requestsToTheFallbackRouterAreScopedToo() = test {
         serveRouters()
         val client = client(userCacheSecret = "scope")
 
         client.chat("{}")
 
-        assertEquals("""{"user_cache_secret":"scope"}""", fallback.requests.single().body.readUtf8())
+        assertEquals("""{${sentCacheMembers("scope")}}""", fallback.requests.single().body.readUtf8())
     }
 }
 

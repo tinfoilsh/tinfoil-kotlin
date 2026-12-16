@@ -10,58 +10,58 @@ import sh.tinfoil.internal.Background
 import java.io.IOException
 import java.net.ProtocolException
 import java.security.SecureRandom
+import java.util.Base64
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 
 /**
- * A client's prompt-cache secret, and the rule that adds it to requests.
+ * A client's prompt-cache secret, and the rule that scopes requests by it.
  *
- * Tinfoil's router keeps a separate prompt cache for each value of the
- * `user_cache_secret` member of a request's JSON body: requests with the
- * same secret, under the same API key, share cached prompt prefixes, and
- * requests with different secrets cannot observe each other's cache timing.
- * [provision] adds the client's secret to the requests that take one and
- * that do not already carry their own.
+ * Tinfoil keeps a separate prompt cache for each secret: requests with the
+ * same secret, under the same API identity, share cached prompt prefixes,
+ * and requests with different secrets cannot observe each other's cache
+ * timing. The secret itself never leaves the client. [provision] sets two
+ * members of a request's JSON body to values that are derived from it:
+ * `user_cache_secret`, and `cache_salt` for a replica that does not read
+ * the first. Nothing but the secret enters either: no credential and no
+ * model.
  *
- * The secret is added below the rule that keeps requests on the enclave's
- * origin and above the transport, so it is written only to a connection that
- * holds the attested key. It is never part of a message or of [toString].
+ * The members are set below the rule that keeps requests on the enclave's
+ * origin and above the transport, so they are written only to a connection
+ * that holds the attested key. The secret is never part of a message or of
+ * [toString].
  */
 internal class UserCacheSecret private constructor(
-    /** The secret itself, for a client that derives from it what it sends. */
+    /** The secret itself, which is never sent: what a client sends is derived from it. */
     val value: String,
     /** The largest body that [provision] reads. */
     private val maxBodyBytes: Long,
 ) {
-    /** The secret as a JSON string, quotes included. */
-    private val json: ByteArray = quote(value)
-
-    /** The member to add to an object that has none. */
-    private val member: ByteArray = "\"$FIELD\":".toByteArray(Charsets.US_ASCII) + json
-
     override fun toString(): String = "UserCacheSecret(hidden)"
 
     /**
-     * [request], with this secret in its body if it takes one; otherwise
+     * [request], with its body scoped if it takes a scope; otherwise
      * [request] itself, or a request whose body is the bytes that were read
      * from [request]'s.
      *
-     * A request takes the secret when it is a `POST` to a path that ends in
-     * one of [ELIGIBLE_PATHS], and its body is the text of one JSON object
-     * in which `user_cache_secret` is absent or is the empty string. The
-     * secret is spliced into that text: every other byte stays as the caller
-     * wrote it, so a number keeps all its digits. The body's content type
-     * and whether it can be sent only once stay the same; its length is the
-     * new text's.
+     * A request takes a scope when it is a `POST` to a path that ends in
+     * one of [ELIGIBLE_PATHS], and its body is the text of one JSON object.
+     * Its root secret is the body's own `user_cache_secret` when that is a
+     * non-empty string, and this secret otherwise; `user_cache_secret` and
+     * `cache_salt` are set to the values that are derived from it, in place
+     * of what the caller wrote for either. They are spliced into the text:
+     * every other byte stays as the caller wrote it, so a number keeps all
+     * its digits. The body's content type and whether it can be sent only
+     * once stay the same; its length is the new text's.
      *
      * Everything else is sent as it is: a body that is not such an object,
      * including one with data after the object or with text that is not
-     * UTF-8; one that names `user_cache_secret` more than once at its top
-     * level, in any spelling; and one whose `user_cache_secret` is a
-     * non-empty string, which is the caller's own scope for the request, or
-     * is not a string.
+     * UTF-8; and one that names `user_cache_secret` or `cache_salt` more
+     * than once at its top level, in any spelling.
      *
      * To decide, the body is read into memory here, before the request is
      * sent and before anything is verified for it, and at most once. What
-     * was read is what is sent, with or without the secret: the body is not
+     * was read is what is sent, with or without the scope: the body is not
      * written a second time, when it could write something else than what
      * was examined. No more than [maxBodyBytes] are held, which is the
      * largest body that the router accepts. So a body that declares more than that, or that can
@@ -70,8 +70,8 @@ internal class UserCacheSecret private constructor(
      *
      * A request to one of those paths whose body cannot be examined is
      * refused, because sending it would put it in the cache that every
-     * client of the API key shares, which is what the secret is there to
-     * prevent:
+     * client of the API identity shares, which is what the secret is there
+     * to prevent:
      * - a duplex body, which is written while the response is read; and
      * - a body that declares no length, can be written only once and turns
      *   out to be longer than [maxBodyBytes]: it is spent by then, and
@@ -119,40 +119,51 @@ internal class UserCacheSecret private constructor(
             // The body can be written again, so the HTTP client deals with it.
             return request
         }
-        // Sent from what was read, whether or not it takes the secret: a
+        // Sent from what was read, whether or not it takes the scope: a
         // second write of the caller's body need not match the first.
-        val held = HeldBody(text, listOfNotNull(splice(text)), body.contentType(), oneShot)
+        val held = HeldBody(text, splices(text), body.contentType(), oneShot)
         return request.newBuilder().method(request.method, held).build()
     }
 
     /**
-     * Where this secret goes in [text], or null if [text] is to be sent as
-     * it is.
+     * The changes that scope [text], in the order of the text, or none if
+     * [text] is to be sent as it is.
      */
-    internal fun splice(text: ByteArray): Splice? {
-        val layout = JsonObjectText.scan(text, FIELD) ?: return null
-        return when (layout.occurrences) {
-            0 -> Splice(
-                layout.closingBrace,
-                layout.closingBrace,
-                if (layout.memberCount == 0) member else COMMA + member,
-            )
-            // Only the empty string asks for the client's secret; `""` is
-            // its one spelling.
-            1 -> if (layout.valueEnd - layout.valueStart == 2 && text[layout.valueStart] == QUOTE) {
-                Splice(layout.valueStart, layout.valueEnd, json)
-            } else {
-                null
+    internal fun splices(text: ByteArray): List<Splice> {
+        var members = 0
+        var secrets = 0
+        var salts = 0
+        var secret: Span? = null
+        var salt: Span? = null
+        val closingBrace = JsonObjectText.members(text) { nameStart, nameEnd, valueStart, valueEnd ->
+            members++
+            if (JsonObjectText.isName(text, nameStart, nameEnd, FIELD)) {
+                secrets++
+                secret = Span(valueStart, valueEnd)
+            } else if (JsonObjectText.isName(text, nameStart, nameEnd, SALT_FIELD)) {
+                salts++
+                salt = Span(valueStart, valueEnd)
             }
-            // A parser may keep the first or the last of repeated members,
-            // so no edit here would mean the same to all of them.
-            else -> null
         }
+        // A parser may keep the first or the last of repeated members, so
+        // no edit here would mean the same to all of them.
+        if (closingBrace < 0 || secrets > 1 || salts > 1) {
+            return emptyList()
+        }
+        return scoped(root(text, secret, value), secret, salt, closingBrace, members > 0)
     }
 
     internal companion object {
         /** The member of a request's body that scopes the prompt cache. */
         const val FIELD: String = "user_cache_secret"
+
+        /** The member that scopes the prompt cache for a replica that does not read [FIELD]. */
+        const val SALT_FIELD: String = "cache_salt"
+
+        private const val SECRET_DOMAIN = "tinfoil/client-cache-secret/v1"
+        private const val SALT_DOMAIN = "tinfoil/client-cache-salt/v2"
+        private const val HMAC = "HmacSHA256"
+        private const val HASH_BYTES = 32
 
         /**
          * The ends of the paths whose bodies take the member: the endpoints
@@ -168,8 +179,6 @@ internal class UserCacheSecret private constructor(
         const val MAX_BODY_BYTES: Long = 64L shl 20
 
         private const val SECRET_BYTES = 32
-        private const val QUOTE = '"'.code.toByte()
-        private val COMMA = byteArrayOf(','.code.toByte())
 
         /** The secret of this process, which every client that is given none shares. */
         val PROCESS: ProcessSecret = ProcessSecret()
@@ -205,6 +214,49 @@ internal class UserCacheSecret private constructor(
         @Throws(ConfigurationException::class)
         fun resolve(explicit: String?, process: ProcessSecret = PROCESS): UserCacheSecret = of(explicit) ?: process.get()
 
+        /**
+         * The root secret of a request whose body is [text]: the body's own
+         * `user_cache_secret`, whose value is at [secret], when that is a
+         * non-empty string, and [client] otherwise.
+         */
+        fun root(text: ByteArray, secret: Span?, client: String): String =
+            secret?.let { JsonObjectText.string(text, it.start, it.end) }.orEmpty().ifEmpty { client }
+
+        /**
+         * The changes that set [FIELD] and [SALT_FIELD], in the text of a
+         * JSON object, to the values that are derived from [root], in the
+         * order of the text. [secret] and [salt] are where the values of
+         * the two members are, each null for a member that the object does
+         * not have: such a member is added before [closingBrace], behind a
+         * comma if the object [hasMembers].
+         */
+        fun scoped(root: String, secret: Span?, salt: Span?, closingBrace: Int, hasMembers: Boolean): List<Splice> {
+            val splices = ArrayList<Splice>()
+            val added = StringBuilder()
+            for ((name, domain, span) in listOf(Triple(FIELD, SECRET_DOMAIN, secret), Triple(SALT_FIELD, SALT_DOMAIN, salt))) {
+                val value = "\"${Base64.getUrlEncoder().withoutPadding().encodeToString(derive(root, domain))}\""
+                if (span != null) {
+                    splices += Splice(span.start, span.end, value.toByteArray(Charsets.US_ASCII))
+                } else {
+                    added.append(if (hasMembers || added.isNotEmpty()) "," else "").append("\"$name\":").append(value)
+                }
+            }
+            if (added.isNotEmpty()) {
+                splices += Splice(closingBrace, closingBrace, added.toString().toByteArray(Charsets.US_ASCII))
+            }
+            return splices.sortedBy { it.start }
+        }
+
+        /** One block of HKDF with SHA-256 (RFC 5869) of [root], without a salt, for [info]. */
+        fun derive(root: String, info: String): ByteArray {
+            // No salt is a block of zeros, by the RFC.
+            val pseudorandomKey = hmac(ByteArray(HASH_BYTES), root.toByteArray(Charsets.UTF_8))
+            return hmac(pseudorandomKey, info.toByteArray(Charsets.US_ASCII) + 1.toByte())
+        }
+
+        private fun hmac(key: ByteArray, data: ByteArray): ByteArray =
+            Mac.getInstance(HMAC).apply { init(SecretKeySpec(key, HMAC)) }.doFinal(data)
+
         /** Whether [url]'s path is one whose bodies take the member. */
         fun isEligible(url: HttpUrl): Boolean = ELIGIBLE_PATHS.any(pathOf(url)::endsWith)
 
@@ -226,19 +278,6 @@ internal class UserCacheSecret private constructor(
                 i++
             }
             return true
-        }
-
-        /** [text] as a JSON string in UTF-8. */
-        private fun quote(text: String): ByteArray {
-            val quoted = StringBuilder(text.length + 2).append('"')
-            for (c in text) {
-                when {
-                    c == '"' || c == '\\' -> quoted.append('\\').append(c)
-                    c.code < 0x20 -> quoted.append("\\u%04x".format(c.code))
-                    else -> quoted.append(c)
-                }
-            }
-            return quoted.append('"').toString().toByteArray(Charsets.UTF_8)
         }
     }
 

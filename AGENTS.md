@@ -141,7 +141,8 @@ A task that is named without a module runs in both modules; `:tinfoil:` or
   discovery with the fallback, unless it is the caller's cancellation. A timeout of the SDK's own
   is never left to pass for the caller's cancellation. Relay URLs follow
   the rules for proxy URLs and are checked when the relay is made.
-- A request body is changed only to add the user cache secret, on the
+- A request body is changed only to set the cache secret and the cache salt
+  that are derived from the user cache secret, on the
   router route, or to replace it with the cache salt, on the gateway route, by rewriting those
   members in the text of a body that a strict JSON scanner accepts as one
   object; every other byte is the caller's. The enclave client never

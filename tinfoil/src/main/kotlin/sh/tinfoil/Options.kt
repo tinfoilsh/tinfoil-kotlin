@@ -176,10 +176,12 @@ public class RouterOptions internal constructor() {
     public var policy: Policy = Policy()
 
     /**
-     * The prompt-cache scope of the client's requests. It is added to the
+     * The prompt-cache scope of the client's requests. Two values that are
+     * derived from it are set in the
      * JSON body of a `POST` to a chat, completions or responses path, and
      * such a request is refused if its body cannot be examined; see
-     * [RouterHttpClient.execute]. Requests with the same secret, under the
+     * [RouterHttpClient.execute]. The secret itself is never sent. Requests
+     * with the same secret, under the
      * same API key, share cached prompt prefixes. Null or empty selects a
      * random secret that is generated once in each process, kept only in
      * memory, and shared by every client in the process that is given none;

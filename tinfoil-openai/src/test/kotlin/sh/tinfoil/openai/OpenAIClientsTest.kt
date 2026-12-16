@@ -53,6 +53,8 @@ import sh.tinfoil.testing.containsText
 import sh.tinfoil.testing.fingerprint
 import sh.tinfoil.testing.httpsServer
 import sh.tinfoil.testing.rejection
+import sh.tinfoil.testing.sentCacheMembers
+import sh.tinfoil.testing.sentCacheSecret
 import sh.tinfoil.tinfoilException
 import java.io.ByteArrayInputStream
 import java.io.InputStream
@@ -229,7 +231,7 @@ class OpenAIClientsTest {
     }
 
     @Test
-    fun theRouterClientSendsToTheRoutersApiWithTheCacheSecretSpliced() = test {
+    fun theRouterClientSendsToTheRoutersApiWithTheCacheScopeSpliced() = test {
         val client = routerClient(userCacheSecret = "scope-0123456789")
         enclave.server.enqueue(completion())
         enclave.server.enqueue(completion())
@@ -245,13 +247,13 @@ class OpenAIClientsTest {
         assertEquals("/v1/chat/completions", first.path)
         assertEquals("Bearer $KEY", first.getHeader("Authorization"))
         val body = first.body.readUtf8()
-        assertTrue(body.endsWith(""","user_cache_secret":"scope-0123456789"}"""), body)
+        assertTrue(body.endsWith(""",${sentCacheMembers("scope-0123456789")}}"""), body)
         assertTrue(body.contains("\"model\":\"a-model\""), body)
         assertEquals(body.length.toString(), first.getHeader("Content-Length"), "the new body's length is declared")
 
         val second = enclave.server.takeRequest().body.readUtf8()
-        assertTrue(second.contains(""""user_cache_secret":"its-own-scope""""), second)
-        assertFalse(second.contains("scope-0123456789"), second)
+        assertTrue(second.contains(""""user_cache_secret":"${sentCacheSecret("its-own-scope")}""""), second)
+        assertFalse(second.contains("its-own-scope") || second.contains("scope-0123456789"), second)
 
         val models = enclave.server.takeRequest()
         assertEquals("GET", models.method)
@@ -268,7 +270,7 @@ class OpenAIClientsTest {
         client.openAI.chat().completions().create(params())
         client.openAIAsync.chat().completions().create(params()).await()
 
-        val secret = Regex(""","user_cache_secret":"([^"]{16,})"}$""")
+        val secret = Regex(""","user_cache_secret":"([^"]{16,})","cache_salt":"[^"]{16,}"}$""")
         val first = assertNotNull(secret.find(enclave.server.takeRequest().body.readUtf8())).groupValues[1]
         val second = assertNotNull(secret.find(enclave.server.takeRequest().body.readUtf8())).groupValues[1]
         assertEquals(first, second)

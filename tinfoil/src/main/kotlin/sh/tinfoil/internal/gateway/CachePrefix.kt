@@ -1,11 +1,9 @@
 package sh.tinfoil.internal.gateway
 
 import sh.tinfoil.internal.transport.JsonObjectText
+import sh.tinfoil.internal.transport.Span
 import java.io.ByteArrayOutputStream
 import java.util.TreeMap
-
-/** A JSON value by where it is in a text: from [start] up to [end]. */
-internal class Span(val start: Int, val end: Int)
 
 /**
  * What a request's cache prefix is the keyed hash of.

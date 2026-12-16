@@ -138,20 +138,22 @@ public class RouterHttpClient private constructor(
      * Through a proxy, the connection is the proxy's, and is validated as
      * any HTTPS connection is.
      *
-     * The client's user cache secret is added to the body of a `POST` whose
-     * path ends in `/chat/completions`, `/completions` or `/responses`, as
-     * the member `user_cache_secret`, if the body is one JSON object in
-     * which that member is absent or the empty string, before the body is
-     * sealed. The rest of the body is sent byte for byte as it was given,
-     * and the request's `Content-Length` is that of the new body. Only a
-     * member with exactly that name counts: one whose name differs from it
-     * only by case, such as `User_Cache_Secret`, is left as it was written,
-     * and the client's member is added beside it. A non-empty
-     * `user_cache_secret` string in the body is the request's own scope and
-     * is kept, so a server can give each of its users a cache of their own.
+     * The body of a `POST` whose path ends in `/chat/completions`,
+     * `/completions` or `/responses` is scoped before it is sealed, if it
+     * is one JSON object: its members `user_cache_secret` and `cache_salt`
+     * are set to two values that are derived from the client's user cache
+     * secret, in place of what the caller wrote for either. A non-empty
+     * `user_cache_secret` string in the body is the secret that they are
+     * derived from instead, so a server can give each of its users a cache
+     * of their own. Neither secret is sent, and no credential enters the
+     * two values. The rest of the body is sent byte for byte as it was
+     * given, and the request's `Content-Length` is that of the new body.
+     * Only a member with exactly one of the two names counts: one whose
+     * name differs only by case, such as `User_Cache_Secret`, is left as it
+     * was written, and the client's member is added beside it.
      * Any other body is sent unchanged: one that is not a JSON object in
-     * UTF-8, one that names the member more than once or with a value that
-     * is not a string, and a body of more than 64 MiB that declares its
+     * UTF-8, one that names either member more than once, and a body of
+     * more than 64 MiB that declares its
      * length or can be written again, which a router refuses for its size.
      * To decide, the body is read into memory before the request is sent:
      * it is written once, then, and what it wrote is what is sent. A

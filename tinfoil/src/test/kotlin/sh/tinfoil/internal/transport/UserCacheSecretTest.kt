@@ -13,6 +13,9 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okio.Buffer
 import okio.BufferedSink
 import sh.tinfoil.ConfigurationException
+import sh.tinfoil.testing.sentCacheMembers
+import sh.tinfoil.testing.sentCacheSalt
+import sh.tinfoil.testing.sentCacheSecret
 import java.io.IOException
 import java.net.ProtocolException
 import java.util.concurrent.atomic.AtomicInteger
@@ -31,28 +34,48 @@ import kotlin.test.assertTrue
 class UserCacheSecretTest {
     private val secret = UserCacheSecret.of("s3cret")!!
 
-    private fun spliced(text: ByteArray, secret: UserCacheSecret = this.secret): String? =
-        secret.splice(text)?.applyTo(text)?.toString(Charsets.UTF_8)
+    /** [text] as it is sent under [secret], or null if it is sent as it is. */
+    private fun spliced(text: ByteArray, secret: UserCacheSecret = this.secret): String? {
+        val splices = secret.splices(text).takeIf { it.isNotEmpty() } ?: return null
+        return Buffer().also { HeldBody(text, splices, null, false).writeTo(it) }.readUtf8()
+    }
 
     private fun spliced(text: String): String? = spliced(text.toByteArray())
 
-    // Where the secret goes.
+    // What is sent for a secret.
 
     @Test
-    fun theSecretIsAddedAsTheLastMemberOfAnObject() {
+    fun theTwoValuesAreThoseOfTheSharedVectors() {
+        assertEquals("KqdnLRGE_WzkenhJak71wArWVJYxTL01IFGkqxcX3Q4", sentCacheSecret("test-secret"))
+        assertEquals("F2pNViQ1aUPagy4IE_5pVQqz2FJKADsdYuTEsV0tFes", sentCacheSalt("test-secret"))
+        assertEquals(
+            """{"model":"m","user_cache_secret":"KqdnLRGE_WzkenhJak71wArWVJYxTL01IFGkqxcX3Q4","cache_salt":"F2pNViQ1aUPagy4IE_5pVQqz2FJKADsdYuTEsV0tFes"}""",
+            spliced("""{"model":"m"}""".toByteArray(), UserCacheSecret.of("test-secret")!!),
+        )
+        // A secret of the body's own is the one that both are derived from.
+        assertEquals(
+            """{"user_cache_secret":"Jibuw_wNvK28zqAh_9574GMrWImuWxyQlLYeDjiM8io","cache_salt":"_hQA1NEVjP6qj5RKjRbMnGLFgtOrjrPfz7_F41FzHZA"}""",
+            spliced("""{"user_cache_secret":"caller-secret"}""".toByteArray(), UserCacheSecret.of("test-secret")!!),
+        )
+    }
+
+    // Where the two members go.
+
+    @Test
+    fun theMembersAreAddedAsTheLastOfAnObject() {
         val cases = mapOf(
-            """{}""" to """{"user_cache_secret":"s3cret"}""",
-            " { } " to """ { "user_cache_secret":"s3cret"} """,
-            "\t\r\n{\n}\n" to "\t\r\n{\n\"user_cache_secret\":\"s3cret\"}\n",
-            """{"a":1}""" to """{"a":1,"user_cache_secret":"s3cret"}""",
-            "{\"a\":1 \n}\n" to "{\"a\":1 \n,\"user_cache_secret\":\"s3cret\"}\n",
-            """{"a":"}","b":"\\","c":"\"}{"}""" to """{"a":"}","b":"\\","c":"\"}{","user_cache_secret":"s3cret"}""",
-            """{"a":[{"b":[]},{}],"c":{"d":{}}}""" to """{"a":[{"b":[]},{}],"c":{"d":{}},"user_cache_secret":"s3cret"}""",
+            """{}""" to """{$ADDED}""",
+            " { } " to """ { $ADDED} """,
+            "\t\r\n{\n}\n" to "\t\r\n{\n$ADDED}\n",
+            """{"a":1}""" to """{"a":1,$ADDED}""",
+            "{\"a\":1 \n}\n" to "{\"a\":1 \n,$ADDED}\n",
+            """{"a":"}","b":"\\","c":"\"}{"}""" to """{"a":"}","b":"\\","c":"\"}{",$ADDED}""",
+            """{"a":[{"b":[]},{}],"c":{"d":{}}}""" to """{"a":[{"b":[]},{}],"c":{"d":{}},$ADDED}""",
             """{"a":null,"b":true,"c":false,"d":-0.5e+10,"e":0,"f":1E-2}""" to
-                """{"a":null,"b":true,"c":false,"d":-0.5e+10,"e":0,"f":1E-2,"user_cache_secret":"s3cret"}""",
-            """{"é":"☃ \ud83d\ude00 😀 \u0000 \/"}""" to """{"é":"☃ \ud83d\ude00 😀 \u0000 \/","user_cache_secret":"s3cret"}""",
-            """{"":1}""" to """{"":1,"user_cache_secret":"s3cret"}""",
-            """{"a":"\ud800"}""" to """{"a":"\ud800","user_cache_secret":"s3cret"}""",
+                """{"a":null,"b":true,"c":false,"d":-0.5e+10,"e":0,"f":1E-2,$ADDED}""",
+            """{"é":"☃ \ud83d\ude00 😀 \u0000 \/"}""" to """{"é":"☃ \ud83d\ude00 😀 \u0000 \/",$ADDED}""",
+            """{"":1}""" to """{"":1,$ADDED}""",
+            """{"a":"\ud800"}""" to """{"a":"\ud800",$ADDED}""",
         )
         for ((text, expected) in cases) {
             assertEquals(expected, spliced(text), text)
@@ -60,14 +83,15 @@ class UserCacheSecretTest {
     }
 
     @Test
-    fun anEmptySecretInTheBodyIsReplacedInPlace() {
+    fun aMemberThatTheBodyHasIsReplacedInPlace() {
         val cases = mapOf(
-            """{"user_cache_secret":""}""" to """{"user_cache_secret":"s3cret"}""",
-            """{"user_cache_secret" : "" ,"a":1}""" to """{"user_cache_secret" : "s3cret" ,"a":1}""",
-            """{"a":1,"user_cache_secret":"","b":2}""" to """{"a":1,"user_cache_secret":"s3cret","b":2}""",
+            """{"user_cache_secret":""}""" to """{"user_cache_secret":"$SECRET","cache_salt":"$SALT"}""",
+            """{"user_cache_secret" : "" ,"a":1}""" to """{"user_cache_secret" : "$SECRET" ,"a":1,"cache_salt":"$SALT"}""",
+            """{"a":1,"cache_salt":"theirs","b":2}""" to """{"a":1,"cache_salt":"$SALT","b":2,"user_cache_secret":"$SECRET"}""",
+            """{"cache_salt" : 7 ,"user_cache_secret":""}""" to """{"cache_salt" : "$SALT" ,"user_cache_secret":"$SECRET"}""",
             // The name in another spelling is the same name.
-            """{"\u0075ser_cache_secret":""}""" to """{"\u0075ser_cache_secret":"s3cret"}""",
-            """{"user\u005Fcache_secret":"", "a":""}""" to """{"user\u005Fcache_secret":"s3cret", "a":""}""",
+            """{"\u0075ser_cache_secret":""}""" to """{"\u0075ser_cache_secret":"$SECRET","cache_salt":"$SALT"}""",
+            """{"user\u005Fcache_secret":"", "cache\u005fsalt":""}""" to """{"user\u005Fcache_secret":"$SECRET", "cache\u005fsalt":"$SALT"}""",
         )
         for ((text, expected) in cases) {
             assertEquals(expected, spliced(text), text)
@@ -75,26 +99,28 @@ class UserCacheSecretTest {
     }
 
     @Test
-    fun aSecretOrAnyOtherValueInTheBodyIsLeftAlone() {
-        val kept = listOf(
-            """{"user_cache_secret":"mine"}""",
-            """{"user_cache_secret":" "}""",
-            """{"user_cache_secret":"\u0000"}""",
-            """{"\u0075ser_cache_secret":"mine"}""",
-            """{"user_cache_secret":null}""",
-            """{"user_cache_secret":0}""",
-            """{"user_cache_secret":false}""",
-            """{"user_cache_secret":{}}""",
-            """{"user_cache_secret":[]}""",
-            """{"user_cache_secret":[""]}""",
+    fun aSecretInTheBodyIsWhatTheTwoValuesAreDerivedFromAndIsNotSent() {
+        val own = mapOf(
+            """{"user_cache_secret":"mine"}""" to "mine",
+            """{"user_cache_secret":" "}""" to " ",
+            """{"user_cache_secret":"\u0000"}""" to "\u0000",
+            """{"\u0075ser_cache_secret":"mi\u006ee"}""" to "mine",
+            """{"user_cache_secret":"caf\u00e9"}""" to "caf\u00e9",
         )
-        for (text in kept) {
-            assertNull(spliced(text), text)
+        for ((text, root) in own) {
+            val sent = Json.parseToJsonElement(assertNotNull(spliced(text), text)).jsonObject
+            assertEquals(JsonPrimitive(sentCacheSecret(root)), sent["user_cache_secret"], text)
+            assertEquals(JsonPrimitive(sentCacheSalt(root)), sent["cache_salt"], text)
+        }
+        // Any other value is no secret: the client's is the one that counts.
+        val others = listOf("\"\"", "null", "0", "false", "{}", "[]", "[\"\"]", "[\"mine\"]")
+        for (value in others) {
+            assertEquals("""{"user_cache_secret":"$SECRET","cache_salt":"$SALT"}""", spliced("""{"user_cache_secret":$value}"""), value)
         }
     }
 
     @Test
-    fun aBodyThatNamesTheSecretTwiceIsLeftAlone() {
+    fun aBodyThatNamesEitherMemberTwiceIsLeftAlone() {
         val repeated = listOf(
             """{"user_cache_secret":"","user_cache_secret":""}""",
             """{"user_cache_secret":"","user_cache_secret":"mine"}""",
@@ -103,6 +129,8 @@ class UserCacheSecretTest {
             """{"user_cache_\u0073ecret":"","user_cache_secret":""}""",
             """{"user_cache_secret":null,"user_cache_secret":""}""",
             """{"user_cache_secret":"","user_cache_secret":"","user_cache_secret":""}""",
+            """{"cache_salt":"a","cache_salt":"b"}""",
+            """{"user_cache_secret":"mine","cache_salt":"a","cache\u005fsalt":"a"}""",
         )
         for (text in repeated) {
             assertNull(spliced(text), text)
@@ -113,16 +141,16 @@ class UserCacheSecretTest {
     fun onlyTopLevelMembersWithExactlyTheNameCount() {
         val cases = mapOf(
             """{"a":{"user_cache_secret":"x","user_cache_secret":"y"}}""" to
-                """{"a":{"user_cache_secret":"x","user_cache_secret":"y"},"user_cache_secret":"s3cret"}""",
+                """{"a":{"user_cache_secret":"x","user_cache_secret":"y"},$ADDED}""",
             """{"a":[{"user_cache_secret":""}],"user_cache_secret":""}""" to
-                """{"a":[{"user_cache_secret":""}],"user_cache_secret":"s3cret"}""",
+                """{"a":[{"user_cache_secret":""}],"user_cache_secret":"$SECRET","cache_salt":"$SALT"}""",
             """{"a":"\"user_cache_secret\":\"\""}""" to
-                """{"a":"\"user_cache_secret\":\"\"","user_cache_secret":"s3cret"}""",
-            """{"User_cache_secret":"","user_cache_secret ":"","user_cache_secre":"","user_cache_secrets":""}""" to
-                """{"User_cache_secret":"","user_cache_secret ":"","user_cache_secre":"","user_cache_secrets":"","user_cache_secret":"s3cret"}""",
-            """{"user_cache_secret\u0000":""}""" to """{"user_cache_secret\u0000":"","user_cache_secret":"s3cret"}""",
-            """{"user_cache_secre\ud83d\ude00":""}""" to """{"user_cache_secre\ud83d\ude00":"","user_cache_secret":"s3cret"}""",
-            """{"\uff55ser_cache_secret":""}""" to """{"\uff55ser_cache_secret":"","user_cache_secret":"s3cret"}""",
+                """{"a":"\"user_cache_secret\":\"\"",$ADDED}""",
+            """{"User_cache_secret":"","user_cache_secret ":"","user_cache_secre":"","user_cache_secrets":"","Cache_Salt":""}""" to
+                """{"User_cache_secret":"","user_cache_secret ":"","user_cache_secre":"","user_cache_secrets":"","Cache_Salt":"",$ADDED}""",
+            """{"user_cache_secret\u0000":""}""" to """{"user_cache_secret\u0000":"",$ADDED}""",
+            """{"user_cache_secre\ud83d\ude00":""}""" to """{"user_cache_secre\ud83d\ude00":"",$ADDED}""",
+            """{"\uff55ser_cache_secret":""}""" to """{"\uff55ser_cache_secret":"",$ADDED}""",
         )
         for ((text, expected) in cases) {
             assertEquals(expected, spliced(text), text)
@@ -135,7 +163,7 @@ class UserCacheSecretTest {
 
         val result = spliced(text)!!
 
-        assertEquals(text.dropLast(1) + ""","user_cache_secret":"s3cret"}""", result)
+        assertEquals(text.dropLast(1) + """,$ADDED}""", result)
         assertTrue(result.contains("18446744073709551617") && result.contains("9007199254740993"))
     }
 
@@ -190,7 +218,7 @@ class UserCacheSecretTest {
         assertNull(spliced("{\"a\":" + "[".repeat(1 shl 20)), "a megabyte of brackets")
         assertNull(spliced("{\"a\":" + "{\"a\":".repeat(1 shl 18)), "objects that never close")
         val objects = "{\"a\":".repeat(5_000) + "1" + "}".repeat(5_000)
-        assertEquals(objects.dropLast(1) + ",\"user_cache_secret\":\"s3cret\"}", spliced(objects))
+        assertEquals(objects.dropLast(1) + ",$ADDED}", spliced(objects))
     }
 
     @Test
@@ -199,12 +227,12 @@ class UserCacheSecretTest {
 
         val result = spliced(text)!!
 
-        assertEquals(text.length + ",\"user_cache_secret\":\"s3cret\"".length, result.length)
-        assertTrue(result.endsWith("9,\"user_cache_secret\":\"s3cret\"}"))
+        assertEquals(text.length + ",$ADDED".length, result.length)
+        assertTrue(result.endsWith("9,$ADDED}"))
     }
 
     @Test
-    fun generatedObjectsKeepTheirMeaningAndGainTheSecret() {
+    fun generatedObjectsKeepTheirMeaningAndGainTheTwoMembers() {
         val random = Random(20261118)
         repeat(500) {
             val text = Generator(random).document()
@@ -212,14 +240,15 @@ class UserCacheSecretTest {
 
             val before = Json.parseToJsonElement(text).jsonObject
             val after = Json.parseToJsonElement(result).jsonObject
-            assertEquals(JsonObject(before + ("user_cache_secret" to JsonPrimitive("s3cret"))), after, text)
-            // Only the secret was added: removing it gives the text back.
-            assertEquals(text, result.replaceFirst(Regex(",?\"user_cache_secret\":\"s3cret\"(?=[ \\n\\t\\r]*}[ \\n\\t\\r]*$)"), ""))
+            val members = mapOf("user_cache_secret" to JsonPrimitive(SECRET), "cache_salt" to JsonPrimitive(SALT))
+            assertEquals(JsonObject(before + members), after, text)
+            // Only the two members were added: removing them gives the text back.
+            assertEquals(text, result.replaceFirst(Regex(",?" + Regex.escape(ADDED) + "(?=[ \\n\\t\\r]*}[ \\n\\t\\r]*$)"), ""))
         }
     }
 
     @Test
-    fun damagedTextNeverFailsAndNeverChangesMoreThanTheSecret() {
+    fun damagedTextNeverFailsAndNeverChangesMoreThanTheTwoMembers() {
         val random = Random(42)
         repeat(3_000) {
             val bytes = Generator(random).document().toByteArray()
@@ -230,14 +259,15 @@ class UserCacheSecretTest {
                     else -> bytes[random.nextInt(bytes.size)] = bytes[random.nextInt(bytes.size)]
                 }
             }
-            val splice = secret.splice(bytes) ?: return@repeat
+            val result = spliced(bytes) ?: return@repeat
             // Whatever was accepted is still JSON to an independent parser,
-            // and holds the secret exactly once.
+            // and holds each of the two members exactly once.
             val text = bytes.toString(Charsets.UTF_8)
-            val result = splice.applyTo(bytes).toString(Charsets.UTF_8)
             val after = Json.parseToJsonElement(result).jsonObject
-            assertEquals(JsonPrimitive("s3cret"), after["user_cache_secret"], text)
+            assertEquals(JsonPrimitive(SECRET), after["user_cache_secret"], text)
+            assertEquals(JsonPrimitive(SALT), after["cache_salt"], text)
             assertEquals(1, Regex("\"user_cache_secret\"\\s*:").findAll(topLevel(result)).count(), text)
+            assertEquals(1, Regex("\"cache_salt\"\\s*:").findAll(topLevel(result)).count(), text)
         }
     }
 
@@ -310,12 +340,14 @@ class UserCacheSecretTest {
     // The secret itself.
 
     @Test
-    fun theSecretIsWrittenAsAJsonString() {
+    fun aSecretOfAnyTextIsNeverWrittenItself() {
         val awkward = "a\"b\\c\n\u0001\u007f \u00e9\u2603\ud83d\ude00</script>"
         val result = spliced("{}".toByteArray(), UserCacheSecret.of(awkward)!!)!!
 
-        assertEquals("{\"user_cache_secret\":\"a\\\"b\\\\c\\u000a\\u0001\u007f \u00e9\u2603\ud83d\ude00</script>\"}", result)
-        assertEquals(JsonPrimitive(awkward), Json.parseToJsonElement(result).jsonObject["user_cache_secret"])
+        assertEquals("{${sentCacheMembers(awkward)}}", result)
+        // The same text as a body's own secret, in the escapes of JSON, is the same secret.
+        val own = "{\"user_cache_secret\":\"a\\\"b\\\\c\\n\\u0001\u007f \\u00e9\u2603\\ud83d\\ude00<\\/script>\"}"
+        assertEquals(JsonPrimitive(sentCacheSecret(awkward)), Json.parseToJsonElement(spliced(own)!!).jsonObject["user_cache_secret"])
     }
 
     @Test
@@ -343,12 +375,14 @@ class UserCacheSecretTest {
         val second = spliced("{}".toByteArray(), UserCacheSecret.resolve(null))!!
 
         assertEquals(first, second, "one secret for the process")
-        val value = assertNotNull(Regex("""\{"user_cache_secret":"([0-9a-f]{64})"}""").matchEntire(first)).groupValues[1]
-        assertTrue(value.toSet().size > 4, "256 random bits, not a constant")
+        val value = UserCacheSecret.resolve(null).value
+        assertTrue(Regex("[0-9a-f]{64}").matches(value) && value.toSet().size > 4, "256 random bits, not a constant")
+        assertEquals("{${sentCacheMembers(value)}}", first)
+        assertFalse(first.contains(value), "the secret itself is not sent")
         assertSame(UserCacheSecret.resolve(null), UserCacheSecret.resolve(null))
         assertFalse(UserCacheSecret.resolve(null).toString().contains(value))
         assertFalse(secret.toString().contains("s3cret"))
-        assertEquals("{\"user_cache_secret\":\"mine\"}", spliced("{}".toByteArray(), UserCacheSecret.resolve("mine")))
+        assertEquals("{${sentCacheMembers("mine")}}", spliced("{}".toByteArray(), UserCacheSecret.resolve("mine")))
     }
 
     // Which requests are given it.
@@ -396,7 +430,7 @@ class UserCacheSecretTest {
         )
         for (path in eligible) {
             val sent = provision(post(path, "{}".toRequestBody(json)))
-            assertEquals("""{"user_cache_secret":"s3cret"}""", sent.text(), path)
+            assertEquals("""{$ADDED}""", sent.text(), path)
         }
         val others = listOf(
             "/v1/embeddings", "/v1/chat/completions/", "/v1/responses/resp_1", "/v1/completionsx", "/v1/models",
@@ -425,7 +459,7 @@ class UserCacheSecretTest {
 
         assertNotSame(request, sent)
         assertEquals(json, sent.body!!.contentType())
-        assertEquals("""{"a":1,"user_cache_secret":"s3cret"}""".length.toLong(), sent.body!!.contentLength())
+        assertEquals("""{"a":1,$ADDED}""".length.toLong(), sent.body!!.contentLength())
         assertFalse(sent.body!!.isOneShot())
         assertFalse(sent.body!!.isDuplex())
         assertEquals("Bearer key", sent.header("Authorization"))
@@ -437,8 +471,8 @@ class UserCacheSecretTest {
     }
 
     @Test
-    fun aBodyThatNeedsNoSecretIsSentFromWhatWasExamined() {
-        for (text in listOf("not json", "[]", """{"user_cache_secret":"mine"}""", """{"user_cache_secret":"","user_cache_secret":""}""", "")) {
+    fun aBodyThatTakesNoScopeIsSentFromWhatWasExamined() {
+        for (text in listOf("not json", "[]", """{"cache_salt":1,"cache_salt":2}""", """{"user_cache_secret":"","user_cache_secret":""}""", "")) {
             val body = CountingBody(text, type = json)
             val request = post("/v1/responses", body)
 
@@ -455,9 +489,9 @@ class UserCacheSecretTest {
 
     @Test
     fun aBodyThatWritesSomethingElseTheSecondTimeIsSentAsItWasExamined() {
-        // The first text carries its own scope, so it is left alone; the
-        // second would land in the cache that every client shares.
-        val texts = ArrayDeque(listOf("""{"user_cache_secret":"mine","n":1}""", """{"prompt":"unscoped-marker","n":1}"""))
+        // The first text names its secret twice, so it is left alone; the
+        // second would be sent without a scope.
+        val texts = ArrayDeque(listOf("""{"cache_salt":"a","cache_salt":"a"}""", """{"prompt":"unscoped-marker","n":1}"""))
         val changing = object : RequestBody() {
             override fun contentType(): MediaType? = json
 
@@ -470,8 +504,8 @@ class UserCacheSecretTest {
 
         val sent = provision(post("/v1/chat/completions", changing))
 
-        assertEquals("""{"user_cache_secret":"mine","n":1}""", sent.text())
-        assertEquals("""{"user_cache_secret":"mine","n":1}""", sent.text())
+        assertEquals("""{"cache_salt":"a","cache_salt":"a"}""", sent.text())
+        assertEquals("""{"cache_salt":"a","cache_salt":"a"}""", sent.text())
     }
 
     @Test
@@ -482,7 +516,7 @@ class UserCacheSecretTest {
         val huge = CountingBody("""{"a":"${"x".repeat(1 shl 20)}"}""", declared = null)
 
         val sent = provision(post("/v1/responses", fits), bounded)
-        assertEquals("""{"a":"${"x".repeat(24)}","user_cache_secret":"s3cret"}""", sent.text())
+        assertEquals("""{"a":"${"x".repeat(24)}",$ADDED}""", sent.text())
         assertEquals(sent.text().length.toLong(), sent.body!!.contentLength(), "the new body knows its length")
 
         for (body in listOf(tooLong, huge)) {
@@ -501,7 +535,7 @@ class UserCacheSecretTest {
 
                 val sent = provision(post("/v1/chat/completions", body))
 
-                assertEquals(text.dropLast(1) + ""","user_cache_secret":"s3cret"}""", sent.text())
+                assertEquals(text.dropLast(1) + """,$ADDED}""", sent.text())
                 assertEquals(1, body.writes.get())
             }
         }
@@ -515,7 +549,7 @@ class UserCacheSecretTest {
         val overOnce = CountingBody("""{"a":"${"x".repeat(25)}"}""", oneShot = true)
 
         assertEquals(32, atTheBound.contentLength())
-        assertTrue(provision(post("/v1/responses", atTheBound), bounded).text().contains("s3cret"))
+        assertTrue(provision(post("/v1/responses", atTheBound), bounded).text().contains(ADDED))
         for (body in listOf(over, overOnce)) {
             val request = post("/v1/responses", body)
             assertSame(request, provision(request, bounded))
@@ -533,7 +567,7 @@ class UserCacheSecretTest {
         assertEquals(1, body.writes.get())
         assertTrue(sent.body!!.isOneShot(), "so that it is still never sent twice")
         assertEquals(json, sent.body!!.contentType())
-        assertEquals("""{"a":1,"user_cache_secret":"s3cret"}""", sent.text())
+        assertEquals("""{"a":1,$ADDED}""", sent.text())
         assertEquals(1, body.writes.get(), "sending does not write the caller's body again")
 
         val plain = CountingBody("not json", oneShot = true, type = json)
@@ -551,7 +585,7 @@ class UserCacheSecretTest {
 
         val sent = provision(post("/v1/responses", stream), bounded)
 
-        assertEquals("""{"a":"${"x".repeat(24)}","user_cache_secret":"s3cret"}""", sent.text())
+        assertEquals("""{"a":"${"x".repeat(24)}",$ADDED}""", sent.text())
         assertTrue(sent.body!!.isOneShot())
         assertEquals(sent.text().length.toLong(), sent.body!!.contentLength())
         assertEquals(json, sent.body!!.contentType())
@@ -664,5 +698,14 @@ class UserCacheSecretTest {
 
         assertEquals("disk on fire", error.message)
         assertContentEquals("{}".toByteArray(), Buffer().also { "{}".toRequestBody().writeTo(it) }.readByteArray())
+    }
+
+    private companion object {
+        /** What a body carries for the secret of these tests, `s3cret`. */
+        val SECRET = sentCacheSecret("s3cret")
+        val SALT = sentCacheSalt("s3cret")
+
+        /** The two members as they are added to a body that has neither. */
+        val ADDED = sentCacheMembers("s3cret")
     }
 }

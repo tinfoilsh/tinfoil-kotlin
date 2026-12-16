@@ -2,6 +2,9 @@ package sh.tinfoil.internal.transport
 
 import java.util.BitSet
 
+/** A JSON value by where it is in a text: from [start] up to [end]. */
+internal class Span(val start: Int, val end: Int)
+
 /**
  * Where a member can be added to, or replaced in, the text of a JSON object
  * without touching any other byte of it.
