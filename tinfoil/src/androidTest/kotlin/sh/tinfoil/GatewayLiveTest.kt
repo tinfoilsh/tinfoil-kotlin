@@ -52,7 +52,7 @@ class GatewayLiveTest {
 
     private fun live(block: suspend () -> Unit) = runBlocking { withTimeout(240.seconds) { block() } }
 
-    // The cache key gives the request a cache prefix, which a prompt this short does not have by itself.
+    // A short chat request with a cache key, which its cache hints have a token for.
     private fun chat(client: GatewayHttpClient, model: String): Request = Request.Builder()
         .url(client.baseUrl.resolve("v1/chat/completions")!!)
         .post(
@@ -123,7 +123,7 @@ class GatewayLiveTest {
                 )
                 assertNotNull(response.request.header("Ehbp-Encapsulated-Key"), "the request was not sealed")
                 assertEquals(model, response.request.header("X-Tinfoil-Model"))
-                assertNotNull(response.request.header("X-Tinfoil-Cache-Prefix"))
+                assertNotNull(response.request.header("X-Tinfoil-Cache-Hints"))
                 assertTrue(response.code in 400..499, "HTTP ${response.code}: ${body.take(200)}")
             }
             assertTrue(model in client.replicas().flatMap { it.models })

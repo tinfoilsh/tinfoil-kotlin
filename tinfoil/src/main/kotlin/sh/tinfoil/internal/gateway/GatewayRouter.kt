@@ -54,7 +54,6 @@ import sh.tinfoil.internal.verification.AttestationVerifier
 import sh.tinfoil.internal.verification.VerifierInputs
 import sh.tinfoil.internal.verification.VerifierOptions
 import java.io.IOException
-import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.coroutineContext
@@ -268,10 +267,11 @@ internal data class ReplicaKey(val host: String, val reference: String, val pinn
  * body, and can read the request's method, URL and headers and nothing of
  * its body.
  *
- * Without a catalog of the caller's, the gateway selects a caller's first
- * replica, and the client keeps, for each caller, the replicas that the
- * gateway named for it and that verified. With one, the replicas of every
- * caller are the hosts of the model's entry.
+ * The client remembers one replica for each model and each value of the
+ * cache hints, whatever the size of the body. For a request that it
+ * remembers none for, the gateway selects the replica; with a catalog of
+ * the caller's, the replica is one of the hosts of the model's entry, the
+ * first that verifies of them in a random order.
  *
  * Creating one performs no I/O.
  */
@@ -293,17 +293,15 @@ internal class GatewayRouter private constructor(
     override val scope: CoroutineScope =
         CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(CALL_PARALLELISM) + CoroutineName("tinfoil-gateway-calls"))
 
-    /** The replicas that the gateway named for each caller; null with a catalog of the caller's. */
-    private val named: CallerReplicas? = selections?.let { CallerReplicas() }
-
     private val origin = Origin.of(baseUrl)
     private val lock = Any()
 
     // Guarded by lock. In the order of use, the least recent first.
     private val replicas = LinkedHashMap<ReplicaKey, Replica>(16, 0.75f, true)
 
-    // Guarded by lock. Cache prefix to the replica that the gateway last sent it to.
-    private val rerouted = HashMap<String, String>()
+    // Guarded by lock. The replica that is remembered for each key, in the
+    // order of use, the least recent first.
+    private val memory = LinkedHashMap<MemoryKey, ReplicaKey>(16, 0.75f, true)
     private var closed = false
 
     /** One replica's verification state and sealed transport. */
@@ -321,20 +319,21 @@ internal class GatewayRouter private constructor(
 
     /**
      * The report of a verification, valid now, of a replica that serves
-     * [model]. With a catalog, replicas are tried in an order that is fixed
-     * for the model, so calling again verifies the same replica while it
-     * stays valid. Without one, the replica is one that the gateway named
-     * for a caller without a credential, as no request asks for it.
+     * [model]. With a catalog, replicas are tried in the order of the
+     * model's entry, so calling again verifies the same replica while it
+     * stays valid. Without one, the replica is the one that is remembered
+     * for the model alone, which the gateway selects without a credential
+     * or cache hints, as no request asks for it.
      */
     @Throws(TinfoilException::class, CancellationException::class)
     suspend fun ensureVerified(model: String): VerificationReport {
         checkOpen()
         GatewayPolicy.requireNamed(model)
-        val (leased, report) = if (named != null) {
-            unrequested(Caller(model, NO_CREDENTIAL))
+        val (leased, report) = if (selections != null) {
+            unrequested(Caller(model))
         } else {
             val route = policy.resolve(model, catalogNow())
-            firstVerified(route, rank(route.hosts, model, first = null), model)
+            firstVerified(route, route.hosts, model)
         }
         release(leased.second)
         return report
@@ -356,12 +355,12 @@ internal class GatewayRouter private constructor(
     suspend fun reverify(model: String): VerificationReport {
         checkOpen()
         GatewayPolicy.requireNamed(model)
-        if (named != null) {
-            return reverifyNamed(Caller(model, NO_CREDENTIAL), named)
+        if (selections != null) {
+            return reverifyRemembered(Caller(model))
         }
         val route = policy.resolve(model, catalogNow())
         var failure: TinfoilException? = null
-        for (host in rank(route.hosts, model, first = null).take(MAX_REPLICAS_TRIED)) {
+        for (host in route.hosts.take(MAX_REPLICAS_TRIED)) {
             coroutineContext.ensureActive()
             val key = route.on(host)
             val replica = try {
@@ -392,12 +391,12 @@ internal class GatewayRouter private constructor(
     }
 
     /**
-     * [reverify] for [caller], whose replicas are those that the gateway
-     * named: a replica that loses its verification is forgotten for the
-     * caller, and the gateway is asked for another, for at most
+     * [reverify] for [caller], whose replica is the one that is remembered
+     * for it: a replica that loses its verification is forgotten, and the
+     * gateway is asked for another, for at most
      * [ReplicaSelection.MAX_ANSWERS] replicas.
      */
-    private suspend fun reverifyNamed(caller: Caller, named: CallerReplicas): VerificationReport {
+    private suspend fun reverifyRemembered(caller: Caller): VerificationReport {
         var failure: TinfoilException? = null
         repeat(ReplicaSelection.MAX_ANSWERS) {
             val (key, replica) = unrequested(caller).first
@@ -414,7 +413,7 @@ internal class GatewayRouter private constructor(
             } finally {
                 release(replica)
             }
-            named.forget(caller, key)
+            forget(caller.key, key)
         }
         throw checkNotNull(failure)
     }
@@ -445,16 +444,15 @@ internal class GatewayRouter private constructor(
      *
      * The request is checked and prepared before any network I/O; see
      * [GatewayRequest.prepare]. Then a replica is chosen, as [candidate]
-     * describes: the caller's replicas are ranked by the request's cache
-     * prefix, so that the requests of one conversation go to one replica,
-     * or in a random order without one, and the first that verifies is
-     * used.
+     * describes: the one that is remembered for the request's model and
+     * cache hints, so that the requests of one conversation go to one
+     * replica, and otherwise the one that the gateway selects.
      *
      * The gateway may answer that it sent the request to another replica,
      * which cannot open it. That replica is then verified in the same way,
      * and the request is sealed to it and sent again, if its body can be
      * written again, at most [MAX_REROUTES] times. A replica that the
-     * gateway names so joins those that it named for the caller.
+     * gateway names so takes the place of the one that was remembered.
      *
      * The gateway may instead refuse to select a replica for the request,
      * with a client or server error status. Its answer is then returned as
@@ -491,10 +489,9 @@ internal class GatewayRouter private constructor(
         // Before a replica is looked for, which a gateway or a catalog
         // could otherwise name for it.
         GatewayPolicy.requireNamed(model)
-        val prefix = prepared.cachePrefix
-        val caller = Caller(model, prepared.request.headers("Authorization").firstOrNull().orEmpty())
+        val caller = Caller(model, prepared.request.headers("Authorization").firstOrNull().orEmpty(), prepared.cacheHints)
         val first = try {
-            candidate(caller, prefix).first
+            candidate(caller).first
         } catch (refused: RefusedSelection) {
             // The gateway's refusal to select a replica for the request is
             // its answer to the request, as its refusal of a sealed one is.
@@ -538,8 +535,7 @@ internal class GatewayRouter private constructor(
                 } catch (e: TinfoilException) {
                     throw e.prefixed("following gateway route to enclave ${printable(routed)}")
                 }
-                remember(prefix, routed)
-                named?.learn(caller, key)
+                remember(caller.key, key)
             }
         } finally {
             replica?.let(::release)
@@ -646,70 +642,68 @@ internal class GatewayRouter private constructor(
     }
 
     /**
-     * A verified replica for [caller]'s request with the cache [prefix],
-     * held for the one that calls this, who has to [release] it, with the
-     * report of its verification.
+     * A verified replica for [caller]'s request, held for the one that
+     * calls this, who has to [release] it, with the report of its
+     * verification. It is the one that is remembered for the request from
+     * then on.
      *
-     * With a catalog of the caller's, it is the first of the hosts of the
-     * model's entry, in the prefix's order, that verifies. Otherwise it is
-     * the first that verifies of the replicas that the gateway named for
-     * [caller], in the order that [order] gives them, where one that no
-     * longer verifies is forgotten for the caller; and with none of those,
-     * the replica that the gateway selects.
+     * It is the replica that is remembered for the request, if that still
+     * verifies. Otherwise that one is forgotten, and it is the replica that
+     * the gateway selects or, with a catalog of the caller's, the first
+     * that verifies of the hosts of the model's entry, in a random order,
+     * so that requests spread over them; a remembered replica is tried
+     * first, and only while the entry names it.
      *
      * @throws RefusedSelection if the gateway refuses to select one.
      */
-    private suspend fun candidate(caller: Caller, prefix: String): Pair<Pair<ReplicaKey, Replica>, VerificationReport> {
-        val before = synchronized(lock) { rerouted[prefix] }
-        if (named == null) {
+    private suspend fun candidate(caller: Caller): Pair<Pair<ReplicaKey, Replica>, VerificationReport> {
+        val remembered = synchronized(lock) { memory[caller.key] }
+        val found = if (selections == null) {
             val route = policy.resolve(caller.model, catalogNow())
-            return firstVerified(route, rank(route.hosts, prefix, before), caller.model)
-        }
-        for (key in order(named.of(caller), prefix, before)) {
-            coroutineContext.ensureActive()
-            try {
-                val (replica, report) = verified(key)
-                return Pair(Pair(key, replica), report)
-            } catch (_: TinfoilException) {
-                // A closed client is not a replica's failure.
-                checkOpen()
-                named.forget(caller, key)
+            firstVerified(route, route.hosts.shuffled().sortedByDescending { it == remembered?.host }, caller.model)
+        } else {
+            if (remembered != null) {
+                try {
+                    val (replica, report) = verified(remembered)
+                    return Pair(Pair(remembered, replica), report)
+                } catch (_: TinfoilException) {
+                    // A closed client is not a replica's failure.
+                    checkOpen()
+                    forget(caller.key, remembered)
+                }
             }
+            selected(caller, selections)
         }
-        return selected(caller, prefix, named, checkNotNull(selections))
+        remember(caller.key, found.first.first)
+        return found
     }
 
     /**
      * [candidate] for a verification that no request started, and so for a
-     * [caller] without a credential or a cache prefix. The gateway's
+     * [caller] without a credential or cache hints. The gateway's
      * refusal to select a replica is then no answer to a request, and is
      * thrown as the error that it amounts to.
      */
     private suspend fun unrequested(caller: Caller): Pair<Pair<ReplicaKey, Replica>, VerificationReport> =
         try {
-            candidate(caller, NO_PREFIX)
+            candidate(caller)
         } catch (refused: RefusedSelection) {
             throw refused.error
         }
 
     /**
-     * The replica that the gateway selects for [caller]'s request with the
-     * cache [prefix], once its attestation document, which comes with the
-     * gateway's answer, verifies under the policy that is resolved for the
-     * model from that answer. A replica that fails is left out of the next
-     * answer, for at most [ReplicaSelection.MAX_ANSWERS] answers; then the
-     * last failure is thrown. A replica that already has a verification
-     * that is valid, from another caller's requests, is not verified again.
+     * The replica that the gateway selects for [caller]'s request, once its
+     * attestation document, which comes with the gateway's answer, verifies
+     * under the policy that is resolved for the model from that answer. A
+     * replica that fails is left out of the next answer, for at most
+     * [ReplicaSelection.MAX_ANSWERS] answers; then the last failure is
+     * thrown. A replica that already has a verification that is valid, from
+     * the requests of another key, is not verified again.
      * A failure to get an answer ends the search, and is thrown; so does
      * the gateway's refusal to select a replica, which is thrown unless a
      * replica has failed before: that failure is then thrown instead.
      */
-    private suspend fun selected(
-        caller: Caller,
-        prefix: String,
-        named: CallerReplicas,
-        selections: DocumentFetcher,
-    ): Pair<Pair<ReplicaKey, Replica>, VerificationReport> {
+    private suspend fun selected(caller: Caller, selections: DocumentFetcher): Pair<Pair<ReplicaKey, Replica>, VerificationReport> {
         val exclude = ArrayList<String>()
         var failure: TinfoilException? = null
         repeat(ReplicaSelection.MAX_ANSWERS) {
@@ -717,7 +711,7 @@ internal class GatewayRouter private constructor(
             // The verifier library makes the nonce, off the caller's thread.
             val nonce = withContext(Background.dispatcher) { policy.newNonce() }
             val answer = try {
-                ReplicaSelection.fetch(selections, baseUrl, caller, prefix, nonce, exclude.toList())
+                ReplicaSelection.fetch(selections, baseUrl, caller, nonce, exclude.toList())
             } catch (e: TinfoilException) {
                 // A closed client is not the gateway's failure.
                 checkOpen()
@@ -736,7 +730,6 @@ internal class GatewayRouter private constructor(
             try {
                 val report = replica.connection.ensureVerified(answer.document, nonce)
                 checkOpen()
-                named.learn(caller, key)
                 return Pair(Pair(key, replica), report)
             } catch (e: Throwable) {
                 release(replica)
@@ -807,13 +800,13 @@ internal class GatewayRouter private constructor(
      *
      * No more than [MAX_REPLICAS] are kept, whether they verified or
      * failed: when there are more, those that no one is using are let go,
-     * the least recently used first, for every caller that the gateway
-     * named them for. One that is in use is never let go, so the client can
+     * the least recently used first, with everything that is remembered
+     * of them. One that is in use is never let go, so the client can
      * keep more for as long as that many are in use at once, which its
      * callers bound.
      */
     private fun replica(key: ReplicaKey): Replica {
-        val evicted = ArrayList<Pair<ReplicaKey, Replica>>()
+        val evicted = ArrayList<Replica>()
         val replica = synchronized(lock) {
             if (closed) {
                 throw closedError()
@@ -825,15 +818,13 @@ internal class GatewayRouter private constructor(
                 val candidate = eldest.next()
                 if (candidate.value.users == 0) {
                     eldest.remove()
-                    evicted += Pair(candidate.key, candidate.value)
+                    memory.values.removeAll { it == candidate.key }
+                    evicted += candidate.value
                 }
             }
             held
         }
-        for ((evictedKey, evictedReplica) in evicted) {
-            named?.forget(evictedKey)
-            evictedReplica.connection.close()
-        }
+        evicted.forEach { it.connection.close() }
         return replica
     }
 
@@ -841,16 +832,23 @@ internal class GatewayRouter private constructor(
         synchronized(lock) { replica.users-- }
     }
 
-    private fun remember(prefix: String, host: String) {
-        if (prefix.isEmpty()) {
-            return
-        }
+    /**
+     * Remembers [replica] for [key], in place of the one that was
+     * remembered. No more than [MAX_REMEMBERED] are remembered: the one
+     * that was used least recently then gives way.
+     */
+    private fun remember(key: MemoryKey, replica: ReplicaKey) {
         synchronized(lock) {
-            if (rerouted.size >= MAX_REROUTED) {
-                rerouted.clear()
+            memory[key] = replica
+            if (memory.size > MAX_REMEMBERED) {
+                memory.remove(memory.keys.first())
             }
-            rerouted[prefix] = host
         }
+    }
+
+    /** Forgets what is remembered for [key], if that is [replica]. */
+    private fun forget(key: MemoryKey, replica: ReplicaKey) {
+        synchronized(lock) { memory.remove(key, replica) }
     }
 
     private fun closedError() = ConfigurationException("the client is closed")
@@ -872,16 +870,12 @@ internal class GatewayRouter private constructor(
          */
         const val MAX_REPLICAS: Int = 256
 
-        private const val MAX_REROUTED = 1024
+        /** How many requests a client remembers the replica of, each by its model and its cache hints. */
+        const val MAX_REMEMBERED: Int = 1024
+
         private const val PRECONDITION_FAILED = 412
         private const val CALL_PARALLELISM = 64
         private const val MAX_PRINTED = 255
-
-        /** The `Authorization` of a caller without one, such as a verification that no request asks for. */
-        private const val NO_CREDENTIAL = ""
-
-        /** The cache prefix of a request without one. */
-        private const val NO_PREFIX = ""
 
         /**
          * A router for the gateway at [url], with every option checked
@@ -933,48 +927,6 @@ internal class GatewayRouter private constructor(
             // Made here, so that closing the client always finds it.
             val selections = if (catalog == null) ReplicaSelection.fetcher(internals.http) else null
             return GatewayRouter(base, gatewayPolicy, secret, catalog, selections, ModelList(internals.http, Urls.isLoopback(base)), open)
-        }
-
-        /**
-         * [known], the replicas that the gateway named for a caller, in the
-         * order in which a request with the cache [prefix] tries them: by
-         * their labels, as [rank] orders those, and each once. Two that the
-         * gateway named by one label, to be verified against different
-         * references, follow each other in the order in which they were
-         * learnt.
-         */
-        fun order(known: List<ReplicaKey>, prefix: String, first: String?): List<ReplicaKey> =
-            rank(known.map { it.host }.distinct(), prefix, first).flatMap { label -> known.filter { it.host == label } }
-
-        /**
-         * [hosts], which are a catalog's hosts or a gateway's labels, in
-         * the order in which a request with the cache [prefix] tries them:
-         * by a score that each has for that prefix, the highest first, so
-         * that a prefix keeps its order when hosts come and go, and with
-         * [first] ahead of the rest if it is one of them. Without a prefix
-         * the order is random.
-         */
-        fun rank(hosts: List<String>, prefix: String, first: String?): List<String> {
-            if (prefix.isEmpty()) {
-                return hosts.shuffled()
-            }
-            val sha256 = MessageDigest.getInstance("SHA-256")
-            val ranked = hosts
-                .map { host ->
-                    val sum = sha256.digest("$prefix\u0000$host".toByteArray(Charsets.UTF_8))
-                    var score = 0L
-                    for (i in 0 until Long.SIZE_BYTES) {
-                        score = (score shl 8) or (sum[i].toLong() and 0xff)
-                    }
-                    Pair(host, score)
-                }
-                .sortedWith { a, b -> java.lang.Long.compareUnsigned(b.second, a.second) }
-                .mapTo(ArrayList()) { it.first }
-            val index = if (first == null) -1 else ranked.indexOf(first)
-            if (index > 0) {
-                ranked.add(0, ranked.removeAt(index))
-            }
-            return ranked
         }
 
         /** [text], which someone else chose, as it can be shown in a message. */

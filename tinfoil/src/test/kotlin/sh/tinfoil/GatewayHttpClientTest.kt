@@ -27,7 +27,6 @@ import okio.BufferedSink
 import okio.buffer
 import okio.sink
 import okio.source
-import sh.tinfoil.internal.gateway.CachePrefix
 import sh.tinfoil.internal.gateway.GatewayPolicy
 import sh.tinfoil.internal.gateway.GatewayRouter
 import sh.tinfoil.internal.gateway.ModelList
@@ -39,6 +38,8 @@ import sh.tinfoil.testing.TestGateway
 import sh.tinfoil.testing.awaitUntil
 import sh.tinfoil.testing.facts
 import sh.tinfoil.testing.httpsServer
+import sh.tinfoil.testing.sentCacheSalt
+import sh.tinfoil.testing.sentCacheSecret
 import sh.tinfoil.testing.containsText
 import java.io.IOException
 import java.io.InterruptedIOException
@@ -340,7 +341,7 @@ class GatewayHttpClientTest {
     // A gateway that selects replicas.
 
     @Test
-    fun aCallerWithoutAReplicaAsksTheGatewayForOneAndVerifiesItFromTheAnswer() = test {
+    fun aRequestThatNoReplicaIsRememberedForAsksTheGatewayForOneAndVerifiesItFromTheAnswer() = test {
         // A label says nothing of where the replica runs, and is never
         // resolved or connected to.
         val label = "0123456789abcdef0123456789abcdef"
@@ -356,9 +357,7 @@ class GatewayHttpClientTest {
         assertTrue(Regex("[0-9a-f]{64}").matches(asked.nonce!!), asked.nonce)
         assertEquals("test-model", asked.model)
         assertEquals("Bearer $API_KEY", asked.authorization)
-        assertEquals(SPEC_PREFIX, asked.cachePrefix)
-        assertEquals("tinfoil-kt", asked.request.getHeader("Tinfoil-SDK"))
-        assertNotNull(asked.request.getHeader("Tinfoil-SDK-Version"))
+        assertEquals(SPEC_HINTS, asked.cacheHints)
         // The replica is verified from the document that came with its
         // label, for the nonce that was sent, before anything is sealed.
         assertEquals(listOf(asked.nonce), gateway.verifier.nonces.toList())
@@ -367,31 +366,46 @@ class GatewayHttpClientTest {
         val received = gateway.received.single()
         assertTrue(received.sealed)
         assertEquals(label, received.request.getHeader("X-Tinfoil-Seal"))
+        assertEquals(SPEC_HINTS, received.request.getHeader("X-Tinfoil-Cache-Hints"))
         assertEquals("https://$label", received.request.getHeader(ENCLAVE_URL_HEADER))
         assertEquals(label, client.replicas().single().host)
 
-        // Later requests of the caller, with the same prefix, another or
-        // none, are sealed to its replica, and the gateway is not asked.
-        client.execute(client.post(SPEC_BODY)).close()
-        client.execute(client.post(SPEC_BODY.replace("\"spec\"", "\"another\""))).close()
-        client.execute(client.post(chat(model = "test-model"))).close()
+        // A later turn of the conversation has the same hints but for the
+        // size of its body, which is larger: it is sealed to the replica
+        // that is remembered, and the gateway is not asked. Neither is it
+        // under another credential, or under none: a credential is no part
+        // of what is remembered.
+        val later = SPEC_BODY.dropLast(2) + """,{"role":"assistant","content":"hi"},{"role":"user","content":"and then?"}]}"""
+        client.execute(client.post(later)).close()
+        client.execute(client.post(SPEC_BODY, authorization = "Bearer another-api-key")).close()
+        client.execute(client.post(SPEC_BODY, authorization = null)).close()
         assertEquals(1, gateway.selections.size)
         assertEquals(List(4) { label }, gateway.received.map { it.request.getHeader("X-Tinfoil-Seal") })
+        assertEquals(
+            SPEC_HINTS.replace("n=${SPEC_BODY.length}", "n=${later.length}"),
+            gateway.received[1].request.getHeader("X-Tinfoil-Cache-Hints"),
+        )
 
-        // Another credential asks for replicas of its own, and a replica
-        // that is verified already is not verified again.
-        client.execute(client.post(SPEC_BODY, authorization = "Bearer another-api-key")).close()
-        assertEquals(listOf("Bearer $API_KEY", "Bearer another-api-key"), gateway.selections.map { it.authorization })
+        // Another value of the hints is another request to the gateway:
+        // another cache key, another first message, and another model. A
+        // replica that is verified already is not verified again.
+        client.execute(client.post(SPEC_BODY.replace("\"spec\"", "\"another\""))).close()
+        client.execute(client.post(SPEC_BODY.replace("hello", "good morning"))).close()
+        assertEquals(3, gateway.selections.size)
+        assertEquals(3, gateway.selections.map { it.cacheHints!!.substringBefore("; n=") }.toSet().size)
         assertNotEquals(gateway.selections[0].nonce, gateway.selections[1].nonce)
         assertEquals(1, gateway.verifications)
 
-        // A request without a credential, and a verification that no
-        // request asks for, are one caller, with no credential and no prefix.
-        client.execute(client.post(chat(model = "test-model"), authorization = null)).close()
+        // A verification that no request asks for has no credential and no
+        // hints, and its replica is remembered for the model alone, as that
+        // of a request without hints is.
         client.ensureVerified("test-model")
-        assertEquals(3, gateway.selections.size)
-        assertNull(gateway.selections[2].authorization)
-        assertNull(gateway.selections[2].cachePrefix)
+        assertEquals(4, gateway.selections.size)
+        assertNull(gateway.selections[3].authorization)
+        assertNull(gateway.selections[3].cacheHints)
+        client.ensureVerified("test-model")
+        client.execute(client.post("""{"model":"test-model","input":"x"}""", path = "v1/embeddings")).close()
+        assertEquals(4, gateway.selections.size)
         assertEquals(1, gateway.verifications)
         assertEquals(emptyList(), gateway.attestationFetches)
     }
@@ -602,14 +616,34 @@ class GatewayHttpClientTest {
     }
 
     @Test
-    fun noMoreReplicasThatTheGatewayNamesAreKeptThanTheLimitAndOneThatIsLetGoIsLetGoForEveryCaller() = test {
+    fun aRememberedReplicaThatNoLongerVerifiesIsForgottenEvenWhenTheGatewaySelectsNoOther() = test {
+        gateway.serve("m" to ("tinfoilsh/m" to listOf("first.example")))
+        val client = gateway.client()
+        client.execute(client.post(chat())).close()
+        // Its verification runs out and it does not verify again, and the
+        // gateway has no replica to select.
+        gateway.refuseEveryReplica()
+        gateway.clock.advance(3600)
+        gateway.selection = { MockResponse().setResponseCode(503) }
+
+        client.execute(client.post(chat())).use { assertEquals(503, it.code) }
+        val fetched = gateway.attestationFetches.size
+        assertTrue(fetched > 0, "the replica was verified again, through the relay")
+
+        // The next request does not try it again: it asks the gateway alone.
+        client.execute(client.post(chat())).use { assertEquals(503, it.code) }
+        assertEquals(fetched, gateway.attestationFetches.size)
+        assertEquals(3, gateway.selections.size)
+    }
+
+    @Test
+    fun noMoreReplicasThatTheGatewayNamesAreKeptThanTheLimitAndOneThatIsLetGoIsForgottenForEveryRequest() = test {
         // The gateway has one replica of its own for each model.
         gateway.selection = { asked -> gateway.selected("r-${asked.model}.example", project = "tinfoil-inference/shared") }
         val client = gateway.client(modelPins = emptyMap())
-        val other = "Bearer another-api-key"
-        // Two callers have the first replica.
+        // Two conversations are remembered at the first replica.
         client.execute(client.post(chat(model = "m1"))).close()
-        client.execute(client.post(chat(model = "m1"), authorization = other)).close()
+        client.execute(client.post(chat(model = "m1", prompt = "another conversation"))).close()
         for (number in 2..GatewayRouter.MAX_REPLICAS) {
             client.ensureVerified("m$number")
         }
@@ -623,15 +657,40 @@ class GatewayHttpClientTest {
         assertEquals(GatewayRouter.MAX_REPLICAS, client.replicas().size)
         assertFalse("r-m1.example" in client.replicas().map { it.host })
 
-        // It is gone for both of its callers: each asks the gateway again,
-        // and the replica is verified again, once, from the document that
-        // comes with the first answer.
+        // It is forgotten for both conversations: each asks the gateway
+        // again, and the replica is verified again, once, from the document
+        // that comes with the first answer.
         client.execute(client.post(chat(model = "m1"))).close()
-        client.execute(client.post(chat(model = "m1"), authorization = other)).close()
+        client.execute(client.post(chat(model = "m1", prompt = "another conversation"))).close()
         assertEquals(4, gateway.selections.count { it.model == "m1" })
         assertEquals(2, gateway.verified.count { it.first == "r-m1.example" })
         assertEquals(emptyList(), gateway.attestationFetches)
         assertEquals(GatewayRouter.MAX_REPLICAS, client.replicas().size)
+    }
+
+    @Test
+    fun noMoreRequestsAreRememberedThanTheLimitAndTheOneUsedLeastRecentlyGivesWay() = test {
+        gateway.serve("m" to ("tinfoilsh/m" to listOf("a.example")))
+        val client = gateway.client()
+        suspend fun turn(conversation: Int) = client.execute(client.post(chat(prompt = "conversation $conversation"))).close()
+        for (conversation in 1..GatewayRouter.MAX_REMEMBERED) {
+            turn(conversation)
+        }
+        assertEquals(GatewayRouter.MAX_REMEMBERED, gateway.selections.size)
+        // Every one of them is remembered, and the first is now the one
+        // that was used last.
+        turn(1)
+        assertEquals(GatewayRouter.MAX_REMEMBERED, gateway.selections.size)
+
+        // One more than the client remembers: the second gives way, and
+        // asks the gateway again when it comes back; the first does not.
+        turn(GatewayRouter.MAX_REMEMBERED + 1)
+        assertEquals(GatewayRouter.MAX_REMEMBERED + 1, gateway.selections.size)
+        turn(1)
+        assertEquals(GatewayRouter.MAX_REMEMBERED + 1, gateway.selections.size)
+        turn(2)
+        assertEquals(GatewayRouter.MAX_REMEMBERED + 2, gateway.selections.size)
+        assertEquals(1, gateway.verifications, "the one replica was verified once")
     }
 
     @Test
@@ -756,7 +815,7 @@ class GatewayHttpClientTest {
     }
 
     @Test
-    fun theCacheSecretStaysOnTheDeviceAndOnlyTheSaltIsSent() = test {
+    fun theCacheSecretStaysOnTheDeviceAndOnlyWhatIsDerivedFromItIsSent() = test {
         gateway.serve("test-model" to ("tinfoilsh/m" to listOf("a.example")))
         val secret = "test-secret"
         val client = gateway.client(userCacheSecret = secret)
@@ -765,36 +824,35 @@ class GatewayHttpClientTest {
 
         val received = gateway.received.single()
         assertEquals(
-            """{"model":"test-model","prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"}],"cache_salt":"$SPEC_SALT"}""",
+            """{"model":"test-model","prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"}],""" +
+                """"user_cache_secret":"$SPEC_SECRET","cache_salt":"$SPEC_SALT"}""",
             received.text,
         )
-        assertEquals(SPEC_PREFIX, received.request.getHeader("X-Tinfoil-Cache-Prefix"))
-        val everything = received.wire + received.plaintext!! + received.request.headers.toString().toByteArray()
-        assertFalse(everything.containsText(secret), "the secret left the device")
-        assertFalse(everything.containsText("user_cache_secret"))
-        assertFalse(received.wire.containsText(SPEC_SALT), "the salt is for the replica, not for the gateway")
+        assertEquals(SPEC_HINTS, received.request.getHeader("X-Tinfoil-Cache-Hints"))
+        val seen = received.wire + received.request.headers.toString().toByteArray()
+        assertFalse((seen + received.plaintext!!).containsText(secret), "the secret left the device")
+        // What is derived from it is for the replica, not for the gateway.
+        assertFalse(seen.containsText(SPEC_SECRET) || seen.containsText(SPEC_SALT) || seen.containsText("user_cache_secret"))
     }
 
     @Test
-    fun accessTokensOfOneSubjectShareACacheScopeAndNothingElse() = test {
+    fun noCredentialEntersTheCacheScope() = test {
         gateway.serve("test-model" to ("tinfoilsh/m" to listOf("a.example")))
         val client = gateway.client()
-        val authorizations = listOf(SPEC_TOKEN, SPEC_RENEWED_TOKEN).map { "Bearer $it" }
+        val accessToken = "eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCJ9.eyJzdWIiOiJ0ZXN0LWFwaS1rZXkiLCJleHAiOjF9.c2lnbmF0dXJl"
+        val authorizations = listOf("Bearer $API_KEY", "Bearer another-api-key", "Bearer $accessToken", "Basic dXNlcjpwYXNzd29yZA==", null)
 
         for (authorization in authorizations) {
             client.execute(client.post(SPEC_BODY, authorization = authorization)).close()
         }
 
-        // Each request goes on under its own token, with the salt and the
-        // prefix of the subject.
+        // Each request goes on under its own credential, with the same two
+        // members and the same hints.
         assertEquals(authorizations, gateway.received.map { it.request.getHeader("Authorization") })
         for (received in gateway.received) {
-            assertTrue(received.text!!.contains("\"cache_salt\":\"$SPEC_SALT\""), received.text)
-            assertEquals(SPEC_PREFIX, received.request.getHeader("X-Tinfoil-Cache-Prefix"))
+            assertTrue(received.text!!.endsWith(""","user_cache_secret":"$SPEC_SECRET","cache_salt":"$SPEC_SALT"}"""), received.text)
+            assertEquals(SPEC_HINTS, received.request.getHeader("X-Tinfoil-Cache-Hints"))
         }
-        // A renewed token is another caller: the gateway is asked for a
-        // replica for it, with the token itself.
-        assertEquals(authorizations, gateway.selections.map { it.authorization })
     }
 
     @Test
@@ -808,14 +866,16 @@ class GatewayHttpClientTest {
 
         val received = gateway.received.single()
         assertEquals(
-            """{ "n" : $large ,"model":"test-model", "x":1.0e+400 ,"cache_salt":"ok_acKhkRMWJQTyOkqE_pywND0Nl8Ha1DU8lDakAV3c"}""",
+            """{ "n" : $large, "user_cache_secret":"${sentCacheSecret(own)}" ,"model":"test-model", "x":1.0e+400 ,"cache_salt":"${sentCacheSalt(own)}"}""",
             received.text,
             "every other byte is the caller's, and an integer above 2^53 keeps its digits",
         )
-        assertNull(received.request.getHeader("X-Tinfoil-Cache-Prefix"))
+        // Its hints are keyed by its own secret, and not by the client's.
+        val hints = assertNotNull(received.request.getHeader("X-Tinfoil-Cache-Hints"))
+        gateway.client(userCacheSecret = own).let { it.execute(it.post("""{"model":"test-model"}""")).close() }
+        assertEquals(gateway.received.last().request.getHeader("X-Tinfoil-Cache-Hints")!!.substringBefore("; n="), hints.substringBefore("; n="))
         val everything = received.wire + received.plaintext!! + received.request.headers.toString().toByteArray()
         assertFalse(everything.containsText("client-secret-0123456789"))
-        assertFalse(everything.containsText("user_cache_secret"))
         assertFalse(received.text!!.contains("\"$own\""))
     }
 
@@ -839,7 +899,7 @@ class GatewayHttpClientTest {
         val received = gateway.received.single()
         assertEquals(body, received.text)
         assertTrue(received.sealed)
-        assertNull(received.request.getHeader("X-Tinfoil-Cache-Prefix"))
+        assertNull(received.request.getHeader("X-Tinfoil-Cache-Hints"))
     }
 
     @Test
@@ -891,7 +951,7 @@ class GatewayHttpClientTest {
                     assertEquals(request.url, sent.requestUrl)
                     assertEquals(authorization, sent.getHeader("Authorization"))
                     assertEquals("kept", sent.getHeader("X-Custom"))
-                    val added = listOf("X-Tinfoil-Model", "X-Tinfoil-Seal", "X-Tinfoil-Cache-Prefix", ENCLAVE_URL_HEADER, "Ehbp-Encapsulated-Key", "Expect")
+                    val added = listOf("X-Tinfoil-Model", "X-Tinfoil-Seal", "X-Tinfoil-Cache-Hints", ENCLAVE_URL_HEADER, "Ehbp-Encapsulated-Key", "Expect")
                     for (header in added) {
                         assertNull(sent.getHeader(header), header)
                     }
@@ -1543,44 +1603,60 @@ class GatewayHttpClientTest {
     private val replicated: () -> Catalog = { entries("test-model" to ("tinfoilsh/m" to replicas)) }
 
     @Test
-    fun aConversationStaysOnTheReplicaThatItsPrefixRanksFirst() = test {
+    fun aConversationStaysOnOneReplicaOfItsEntryAndConversationsSpreadOverThem() = test {
         val client = gateway.client(catalog = replicated)
-        val order = GatewayRouter.rank(replicas, SPEC_PREFIX, null)
-        assertEquals("d.example:8443", order.first())
         repeat(5) { turn ->
             val body = """{"model":"test-model","prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"},{"role":"assistant","content":"turn $turn"}]}"""
             client.execute(client.post(body)).close()
         }
-        assertEquals(List(5) { "d.example:8443" }, gateway.received.map { it.request.getHeader("X-Tinfoil-Seal") })
-        assertEquals(listOf("d.example:8443"), gateway.attestationFetches, "one replica was verified, once")
-        assertEquals(List(5) { SPEC_PREFIX }, gateway.received.map { it.request.getHeader("X-Tinfoil-Cache-Prefix") })
-        assertEquals("https://d.example:8443", gateway.received.first().request.getHeader(ENCLAVE_URL_HEADER))
+        val replica = gateway.received.first().request.getHeader("X-Tinfoil-Seal")!!
+        assertTrue(replica in replicas, replica)
+        assertEquals(List(5) { replica }, gateway.received.map { it.request.getHeader("X-Tinfoil-Seal") })
+        assertEquals(listOf(replica), gateway.attestationFetches, "one replica was verified, once")
+        assertEquals(
+            List(5) { SPEC_HINTS.substringBefore("; n=") },
+            gateway.received.map { it.request.getHeader("X-Tinfoil-Cache-Hints")!!.substringBefore("; n=") },
+        )
+        assertEquals("https://$replica", gateway.received.first().request.getHeader(ENCLAVE_URL_HEADER))
+
+        // Enough conversations for a random choice to reach more than one
+        // replica: no request is pinned to the entry's first host.
+        gateway.received.clear()
+        repeat(32) { client.execute(client.post(chat(model = "test-model", prompt = "conversation $it"))).close() }
+        assertTrue(gateway.received.map { it.request.getHeader("X-Tinfoil-Seal") }.toSet().size > 1, "conversations go to any replica")
+        assertEquals(emptyList(), gateway.selections.toList(), "the gateway was asked to select a replica")
     }
 
     @Test
-    fun aPromptUnderTheFloorIsNotKeptOnOneReplicaAndOneAtTheFloorIs() = test {
-        val hosts = listOf("a.example", "b.example", "c.example", "d.example")
+    fun aRememberedReplicaIsTriedFirstWhileTheEntryNamesIt() = test {
+        var hosts = listOf("a.example", "b.example", "c.example")
+        gateway.endorse = { replica, _ -> if (replica == "a.example") gateway.refuse() else gateway.endorsement(replica) }
         val client = gateway.client(catalog = { entries("m" to ("tinfoilsh/m" to hosts)) })
-        // Enough requests for a random choice to reach more than one replica.
-        val requests = 32
-        repeat(requests) { client.execute(client.post(chat())).close() }
-        assertTrue(gateway.received.all { it.request.getHeader("X-Tinfoil-Cache-Prefix") == null })
-        assertTrue(gateway.received.map { it.request.getHeader("X-Tinfoil-Seal") }.toSet().size > 1, "a short prompt goes to any replica")
+        suspend fun sealedTo(): String {
+            client.execute(client.post(chat())).close()
+            return gateway.received.last().request.getHeader("X-Tinfoil-Seal")!!
+        }
 
-        gateway.received.clear()
-        repeat(requests) { client.execute(client.post(chat(prompt = "x".repeat(CachePrefix.MIN_PROMPT_BYTES)))).close() }
-        val prefix = assertNotNull(gateway.received.first().request.getHeader("X-Tinfoil-Cache-Prefix"))
-        assertEquals(
-            List(requests) { GatewayRouter.rank(hosts, prefix, null).first() },
-            gateway.received.map { it.request.getHeader("X-Tinfoil-Seal") },
-            "a long prompt goes to the replica that its prefix ranks first",
-        )
+        // The host that does not verify is passed over, whatever the order.
+        val first = sealedTo()
+        assertTrue(first in listOf("b.example", "c.example"), first)
+        // The one that verified is remembered: the conversation goes to it
+        // every time, and nothing is verified for that.
+        val fetched = gateway.attestationFetches.size
+        repeat(16) { assertEquals(first, sealedTo()) }
+        assertEquals(fetched, gateway.attestationFetches.size)
+
+        // A remembered host that the entry no longer names is not used.
+        hosts = listOf("d.example")
+        assertEquals("d.example", sealedTo())
+        hosts = listOf("a.example", "b.example", "c.example", "d.example")
+        repeat(16) { assertEquals("d.example", sealedTo()) }
     }
 
     @Test
     fun aReplicaThatDoesNotVerifyIsPassedOverAndNothingIsSealedToIt() = test {
-        val order = GatewayRouter.rank(replicas, SPEC_PREFIX, null)
-        gateway.endorse = { replica, _ -> if (replica == order[2]) gateway.endorsement(replica) else gateway.refuse() }
+        val good = replicas[2]
+        gateway.endorse = { replica, _ -> if (replica == good) gateway.endorsement(replica) else gateway.refuse() }
         val results = CopyOnWriteArrayList<VerificationAttempt>()
         val hosts = CopyOnWriteArrayList<String>()
         val client = gateway.client(
@@ -1593,18 +1669,22 @@ class GatewayHttpClientTest {
 
         client.execute(client.post(SPEC_BODY)).close()
 
-        // In the order of the rank, each tried twice before the next.
-        assertEquals(listOf(order[0], order[0], order[1], order[1], order[2]), gateway.attestationFetches)
-        assertEquals(listOf(order[2]), gateway.received.map { it.request.getHeader("X-Tinfoil-Seal") })
+        // The replicas come in any order: each that fails is tried twice
+        // before the next, up to the one that verifies.
+        val tried = gateway.attestationFetches.toList()
+        val failing = tried.dropLast(1).distinct()
+        assertEquals(failing.flatMap { listOf(it, it) } + good, tried)
+        assertFalse(good in failing)
+        assertEquals(listOf(good), gateway.received.map { it.request.getHeader("X-Tinfoil-Seal") })
         assertTrue(gateway.received.single().sealed)
         // Each replica's entry holds its own last attempt, the failed ones
         // included.
         val entries = client.replicas().associateBy { it.host }
-        assertEquals(setOf(order[0], order[1], order[2]), entries.keys)
-        assertEquals(gateway.key(order[2]).publicKey, entries.getValue(order[2]).lastAttempt.facts?.hpkePublicKey)
-        assertEquals(entries.getValue(order[2]).lastAttempt.report, entries.getValue(order[2]).current)
-        assertEquals(order[2], jsonHost(entries.getValue(order[2]).current))
-        for (failed in listOf(order[0], order[1])) {
+        assertEquals(failing.toSet() + good, entries.keys)
+        assertEquals(gateway.key(good).publicKey, entries.getValue(good).lastAttempt.facts?.hpkePublicKey)
+        assertEquals(entries.getValue(good).lastAttempt.report, entries.getValue(good).current)
+        assertEquals(good, jsonHost(entries.getValue(good).current))
+        for (failed in failing) {
             assertEquals(failed, jsonHost(rejectedReport(entries.getValue(failed).lastAttempt.error)))
             assertNull(entries.getValue(failed).current, "a replica that failed has no current verification")
             val error = assertIs<AttestationException>(entries.getValue(failed).lastAttempt.error)
@@ -1612,24 +1692,24 @@ class GatewayHttpClientTest {
             assertEquals(VerificationLayer.QUOTE, rejected.report.failedStep?.layer)
         }
         // One report for each attempt, with the replica that it verified.
-        awaitUntil { results.size == 5 }
-        assertEquals(listOf(order[0], order[0], order[1], order[1], order[2]), hosts)
-        assertEquals(listOf(false, false, false, false, true), results.map { it.report != null })
+        awaitUntil { results.size == tried.size }
+        assertEquals(tried, hosts)
+        assertEquals(tried.map { it == good }, results.map { it.report != null })
         assertEquals(hosts, results.map { jsonHost(it.report ?: rejectedReport(it.error)) })
     }
 
     @Test
     fun aReplicaThatTheCallersCheckRejectsIsPassedOver() = test {
-        val order = GatewayRouter.rank(replicas, SPEC_PREFIX, null)
-        val rejected = gateway.key(order[0]).publicKey
+        val accepted = gateway.key(replicas[1]).publicKey
         val client = gateway.client(
             catalog = replicated,
-            verificationCheck = { if (it.hpkePublicKey == rejected) throw IllegalStateException("not this one") },
+            verificationCheck = { if (it.hpkePublicKey != accepted) throw IllegalStateException("not this one") },
         )
         client.execute(client.post(SPEC_BODY)).close()
-        assertEquals(listOf(order[1]), gateway.received.map { it.request.getHeader("X-Tinfoil-Seal") })
-        // A rejection is a decision, so it is not tried again.
-        assertEquals(listOf(order[0], order[1]), gateway.attestationFetches)
+        assertEquals(listOf(replicas[1]), gateway.received.map { it.request.getHeader("X-Tinfoil-Seal") })
+        // A rejection is a decision, so no replica is tried again.
+        assertEquals(replicas[1], gateway.attestationFetches.last())
+        assertEquals(gateway.attestationFetches.distinct(), gateway.attestationFetches.toList())
     }
 
     @Test
@@ -1673,12 +1753,12 @@ class GatewayHttpClientTest {
         assertEquals(2 * GatewayRouter.MAX_REPLICAS_TRIED, gateway.attestationFetches.size)
         gateway.attestationFetches.clear()
         assertFailsWith<AttestationException> { client.ensureVerified("m") }
-        assertEquals(GatewayRouter.rank(many, "m", null).take(GatewayRouter.MAX_REPLICAS_TRIED), gateway.attestationFetches.distinct())
+        assertEquals(many.take(GatewayRouter.MAX_REPLICAS_TRIED), gateway.attestationFetches.distinct())
     }
 
     @Test
-    fun ensureVerifiedTriesReplicasInAFixedOrderAndReusesAVerification() = test {
-        val order = GatewayRouter.rank(replicas, "test-model", null)
+    fun ensureVerifiedTriesReplicasInTheOrderOfTheEntryAndReusesAVerification() = test {
+        val order = replicas
         gateway.endorse = { replica, _ -> if (replica == order[0]) gateway.refuse() else gateway.endorsement(replica) }
         val client = gateway.client(catalog = replicated)
 
@@ -1701,7 +1781,7 @@ class GatewayHttpClientTest {
 
     @Test
     fun reverifyVerifiesTheReplicaInUseAgainAndNoOther() = test {
-        val order = GatewayRouter.rank(replicas, "test-model", null)
+        val order = replicas
         val client = gateway.client(catalog = replicated)
         val ensured = client.ensureVerified("test-model")
         gateway.clock.advance(60)
@@ -1723,7 +1803,7 @@ class GatewayHttpClientTest {
 
     @Test
     fun reverifyThrowsAFailureThatKeepsTheReplicasVerification() = test {
-        val order = GatewayRouter.rank(replicas, "test-model", null)
+        val order = replicas
         val client = gateway.client(catalog = replicated)
         val ensured = client.ensureVerified("test-model")
         gateway.attestationFetches.clear()
@@ -1740,7 +1820,7 @@ class GatewayHttpClientTest {
 
     @Test
     fun reverifyMovesOnFromAReplicaWhoseVerificationAnAttestationFailureWithdrew() = test {
-        val order = GatewayRouter.rank(replicas, "test-model", null)
+        val order = replicas
         val client = gateway.client(catalog = replicated)
         client.ensureVerified("test-model")
         gateway.endorse = { replica, _ -> if (replica == order[0]) gateway.refuse() else gateway.endorsement(replica) }
@@ -1881,7 +1961,7 @@ class GatewayHttpClientTest {
         MockResponse().setResponseCode(412).apply { replica?.let { setHeader("X-Tinfoil-Seal", it) } }
 
     @Test
-    fun aReplicaThatTheGatewayRoutesACallerToJoinsItsReplicas() = test {
+    fun aReplicaThatTheGatewayRoutesARequestToTakesThePlaceOfTheOneThatWasRemembered() = test {
         gateway.serve("test-model" to ("tinfoilsh/m" to listOf("first.example")))
         gateway.intercept = { if (it.getHeader("X-Tinfoil-Seal") == "first.example") routedTo("second.example") else null }
         val client = gateway.client(modelPins = mapOf("test-model" to ModelPin("tinfoilsh/m@v1")))
@@ -1896,31 +1976,31 @@ class GatewayHttpClientTest {
         val received = gateway.received.single()
         assertEquals("second.example", received.request.getHeader("X-Tinfoil-Seal"))
         assertTrue(received.sealed)
-        assertEquals(SPEC_PREFIX, received.request.getHeader("X-Tinfoil-Cache-Prefix"))
+        assertEquals(SPEC_HINTS, received.request.getHeader("X-Tinfoil-Cache-Hints"))
 
-        // Requests with that prefix are sealed to it directly from now on,
+        // It is the one that is remembered for those hints from now on: the
+        // conversation is sealed to it directly, without asking the gateway,
         gateway.intercept = { null }
         client.execute(client.post(SPEC_BODY)).close()
         assertEquals("second.example", gateway.received.last().request.getHeader("X-Tinfoil-Seal"))
-        // and one with another prefix goes to the first, for that prefix,
-        // of the replicas that the gateway has named for the caller.
-        val known = listOf("first.example", "second.example")
-        for (key in listOf("p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8")) {
-            client.execute(client.post(SPEC_BODY.replace("\"spec\"", "\"$key\""))).close()
-            val sent = gateway.received.last().request
-            assertEquals(GatewayRouter.rank(known, sent.getHeader("X-Tinfoil-Cache-Prefix")!!, null).first(), sent.getHeader("X-Tinfoil-Seal"), key)
-        }
-        assertEquals(1, gateway.selections.size, "replicas that the gateway named need no new selection")
+        assertEquals(1, gateway.selections.size)
+        // and a request with other hints asks the gateway, and goes where
+        // the gateway selects.
+        client.execute(client.post(SPEC_BODY.replace("\"spec\"", "\"another\""))).close()
+        assertEquals("first.example", gateway.received.last().request.getHeader("X-Tinfoil-Seal"))
+        assertEquals(2, gateway.selections.size)
         assertEquals(2, gateway.verifications)
     }
 
     @Test
     fun aRequestThatTheGatewayRoutedElsewhereIsSealedAgainToThatReplicaOnceItVerifies() = test {
-        val order = GatewayRouter.rank(replicas, SPEC_PREFIX, null)
-        val other = order[3]
-        gateway.intercept = { if (it.getHeader("X-Tinfoil-Seal") == order[0]) routedTo(other) else null }
+        // The catalog names one replica at first, and the gateway routes to another.
+        val first = replicas[0]
+        val other = replicas[3]
+        var hosts = listOf(first)
+        gateway.intercept = { if (it.getHeader("X-Tinfoil-Seal") == first) routedTo(other) else null }
         val pinned = mapOf("test-model" to ModelPin("tinfoilsh/m@v1"))
-        val client = gateway.client(modelPins = pinned, catalog = replicated)
+        val client = gateway.client(modelPins = pinned, catalog = { entries("test-model" to ("tinfoilsh/m" to hosts)) })
         val prompt = PROMPT
         val body = """{"model":"test-model","prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"},{"role":"user","content":"$prompt"}]}"""
 
@@ -1928,29 +2008,27 @@ class GatewayHttpClientTest {
 
         // The replica that the gateway named was verified like any other,
         // against the model's pin, before the body was sealed to its key.
-        assertEquals(listOf(order[0], other), gateway.attestationFetches)
+        assertEquals(listOf(first, other), gateway.attestationFetches)
         assertEquals(setOf(Pin(repo = "tinfoilsh/m@v1")), gateway.verified.map { it.second }.toSet())
         val received = gateway.received.single()
         assertEquals(other, received.request.getHeader("X-Tinfoil-Seal"))
         assertEquals("https://$other", received.request.getHeader(ENCLAVE_URL_HEADER))
-        assertEquals(setOf(order[0], other), client.replicas().map { it.host }.toSet())
+        assertEquals(setOf(first, other), client.replicas().map { it.host }.toSet())
         assertTrue(received.sealed)
         assertFalse(received.wire.containsText(prompt))
         assertTrue(received.text!!.contains(prompt) && received.text!!.contains("\"cache_salt\":\"$SPEC_SALT\""), received.text)
-        assertEquals(SPEC_PREFIX, received.request.getHeader("X-Tinfoil-Cache-Prefix"))
+        assertEquals(SPEC_HINTS.substringBefore("; n="), received.request.getHeader("X-Tinfoil-Cache-Hints")!!.substringBefore("; n="))
 
-        // The conversation goes to that replica first from now on, and
-        // another conversation is ranked as before.
+        // Once the catalog names that replica, the conversation goes to it
+        // from now on, and another conversation to a host of the entry.
+        hosts = listOf(first, other)
         gateway.intercept = { null }
-        client.execute(client.post(body)).close()
-        assertEquals(other, gateway.received.last().request.getHeader("X-Tinfoil-Seal"))
+        repeat(8) {
+            client.execute(client.post(body)).close()
+            assertEquals(other, gateway.received.last().request.getHeader("X-Tinfoil-Seal"))
+        }
         client.execute(client.post("""{"model":"test-model","prompt_cache_key":"another conversation","messages":[]}""")).close()
-        val another = gateway.received.last().request
-        assertNotEquals(SPEC_PREFIX, another.getHeader("X-Tinfoil-Cache-Prefix"))
-        assertEquals(
-            GatewayRouter.rank(replicas, another.getHeader("X-Tinfoil-Cache-Prefix")!!, null).first(),
-            another.getHeader("X-Tinfoil-Seal"),
-        )
+        assertTrue(gateway.received.last().request.getHeader("X-Tinfoil-Seal") in hosts)
 
         // A replica that the catalog does not list is followed for the
         // request, once it verifies; the next request goes by the catalog.
@@ -1959,7 +2037,7 @@ class GatewayHttpClientTest {
         assertEquals("z.example", gateway.received.last().request.getHeader("X-Tinfoil-Seal"))
         gateway.intercept = { null }
         client.execute(client.post(body)).close()
-        assertEquals(order[0], gateway.received.last().request.getHeader("X-Tinfoil-Seal"))
+        assertTrue(gateway.received.last().request.getHeader("X-Tinfoil-Seal") in hosts)
     }
 
     @Test
@@ -2335,14 +2413,12 @@ class GatewayHttpClientTest {
         const val NOT_SERVED = "is not pinned and has no valid bare tinfoil-inference/ project with replicas in the gateway catalog"
         const val PROMPT = "a-prompt-that-must-not-be-seen-on-the-wire"
         const val SPEC_BODY = """{"model":"test-model","prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"}]}"""
-        const val SPEC_SALT = "DpKycpNLBpMrAyjpNCVBx66rSpZVwsZJPz5Ty66bBy8"
-        const val SPEC_PREFIX = "bb740d0959bbedefd64313c549e35475238b35a15920b0e05745a5e7a1895ec0"
+        const val SPEC_SECRET = "KqdnLRGE_WzkenhJak71wArWVJYxTL01IFGkqxcX3Q4"
+        const val SPEC_SALT = "F2pNViQ1aUPagy4IE_5pVQqz2FJKADsdYuTEsV0tFes"
 
-        // An access token of the subject test-api-key, and the same token
-        // renewed: it has other claims and another signature.
-        const val SPEC_TOKEN = "eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCJ9.eyJzdWIiOiJ0ZXN0LWFwaS1rZXkiLCJleHAiOjF9.c2lnbmF0dXJl"
-        const val SPEC_RENEWED_TOKEN =
-            "eyJhbGciOiJFUzI1NiIsInR5cCI6ImFwcGxpY2F0aW9uL0FUK0pXVCJ9.eyJleHAiOjIsInN1YiI6InRlc3QtYXBpLWtleSJ9.YW5vdGhlciBzaWduYXR1cmU"
+        /** The cache hints of [SPEC_BODY] under the secret `test-secret`. */
+        const val SPEC_HINTS = "v=1; p=2887dac03c29918ecc3f73d87cbdcb32; k=51bdb59471bd66de059ebb31078d37a3; " +
+            "u=547ca5cd239b55d21b629ae556826be4; c=36a2a06026fdd9f98935dbc585c5c944; n=95"
         val JSON = "application/json".toMediaType()
     }
 }

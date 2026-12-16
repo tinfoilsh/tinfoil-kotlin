@@ -143,7 +143,7 @@ A task that is named without a module runs in both modules; `:tinfoil:` or
   the rules for proxy URLs and are checked when the relay is made.
 - A request body is changed only to set the cache secret and the cache salt
   that are derived from the user cache secret, on the
-  router route, or to replace it with the cache salt, on the gateway route, by rewriting those
+  router route and on the gateway route, by rewriting those
   members in the text of a body that a strict JSON scanner accepts as one
   object; every other byte is the caller's. The enclave client never
   changes a body. On the router route, a body that the scanner does not
@@ -152,8 +152,10 @@ A task that is named without a module runs in both modules; `:tinfoil:` or
 - The gateway, what it answers when it selects a replica, and a caller's
   catalog are untrusted: they only propose replicas, by a host or a label
   that is never resolved or connected to. A client is created without
-  network I/O and fetches no catalog by itself: the gateway selects a
-  caller's first replica, and its answer is read as a catalog's entry is.
+  network I/O and fetches no catalog by itself: the gateway selects the
+  replica of a request that the client remembers none for, and its answer
+  is read as a catalog's entry is. What the client remembers a replica by is
+  a request's model and its cache hints, never a credential.
   The request that asks for it carries the caller's credential, so it goes
   to the gateway alone, and no redirect of it is followed.
   A client serves the models that it has pins for, and a model without a
@@ -174,8 +176,9 @@ A task that is named without a module runs in both modules; `:tinfoil:` or
   without a body for the model list, which the gateway answers itself: it is sent to the
   gateway as it is, with nothing sealed and no header added, on connections
   that follow no redirect, and nothing depends on its answer. The client's cache secret never
-  leaves the device on this route; only the salt that is derived from it
-  does.
+  leaves the device; only the values that are derived from it do, in the
+  body and in the cache hints, and no credential or model enters any of
+  them.
 - Every export of the gateway route carries `@ExperimentalTinfoilApi`, its
   KDoc says that it may change or be removed, and `ExperimentalApiTest`
   of its module lists it. Experimental classes stay in the API dumps.

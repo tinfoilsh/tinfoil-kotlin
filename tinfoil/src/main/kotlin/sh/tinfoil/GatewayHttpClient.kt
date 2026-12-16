@@ -28,14 +28,13 @@ import java.io.IOException
  * as [Transport.Ehbp] does; the response's body is sealed in turn. The
  * gateway forwards what it cannot read.
  *
- * The gateway selects the replica. A request whose caller, which is its
- * model together with its `Authorization` header, has no verified replica
- * yet asks the gateway for one, and the gateway answers with the replica's
- * attestation document and the label that it names the replica by. The
- * client verifies that document under its own policy before it seals
- * anything, and keeps the replicas that the gateway names for each caller.
- * It keeps no `Authorization` header for that: a caller is known by a
- * digest of its header and its model.
+ * The gateway selects the replica. A request that the client remembers no
+ * replica for asks the gateway for one, and the gateway answers with the
+ * replica's attestation document and the label that it names the replica
+ * by. The client verifies that document under its own policy before it
+ * seals anything, and remembers the replica for the request's model and
+ * its cache hints, which a later turn of the same conversation shares. No
+ * credential is part of what it remembers.
  * A label is never resolved or connected to. With [GatewayOptions.catalog],
  * the client chooses among the replicas that the catalog lists instead,
  * and the gateway is not asked.
@@ -98,11 +97,11 @@ public class GatewayHttpClient private constructor(
     /**
      * Returns the report of a verification, valid now, of a replica that
      * serves [model], verifying a replica first only if that is needed.
-     * The replica is one that the gateway selects for a caller without a
-     * credential, since no request asks for it: the gateway is asked the
+     * The replica is one that the gateway selects without a credential or
+     * cache hints, since no request asks for it: the gateway is asked the
      * first time, and that replica's report is returned while it stays
-     * valid. With [GatewayOptions.catalog], replicas are tried in an order
-     * that is fixed for the model. A request for the model may still go to
+     * valid. With [GatewayOptions.catalog], replicas are tried in the order
+     * of the model's entry. A request for the model may still go to
      * another replica, which is verified in the same way before anything
      * is sealed to it. It is safe to call from the main thread.
      *
@@ -207,42 +206,43 @@ public class GatewayHttpClient private constructor(
      * **The prompt cache.** On a `POST` with the content type
      * `application/json` whose path ends in `/chat/completions`,
      * `/completions` or `/responses` and whose body is a JSON object, the
-     * member `user_cache_secret` is removed from the body, and `cache_salt`
-     * is set to a salt that is derived on this device from that secret, or
-     * from the client's when the body has none or an empty one, and from
-     * the request's bearer credential, or from its subject if it is an
-     * access token, a JSON Web Token of the type `at+jwt`: the subject is
-     * read without verifying the token, so that a renewed token keeps the
-     * cache of the one before it. On those requests no secret leaves the
-     * device. The header `X-Tinfoil-Cache-Prefix`, which the gateway reads
-     * to keep a conversation on one replica, is set to a keyed hash of what
-     * Tinfoil's router keys a request on: the body's `prompt_cache_key`,
-     * and the start of its tools, of its system message and of its first
-     * user message. A request has that header only if its body has a
-     * `prompt_cache_key` or a prompt of at least 4096 bytes. These edits
-     * rewrite only those members in the body's text: every other byte is
-     * sent as it was given, so a number keeps all its digits.
+     * members `user_cache_secret` and `cache_salt` are set to two values
+     * that are derived on this device from the client's cache secret, or
+     * from the body's own `user_cache_secret` when that is a non-empty
+     * string, in place of what the caller wrote for either. On those
+     * requests no secret leaves the device, and no credential enters what
+     * does. The header `X-Tinfoil-Cache-Hints`, which the gateway reads to
+     * keep a conversation on one replica, is set to keyed tokens, under a
+     * key that is derived from the same secret, of the body's
+     * `prompt_cache_key`, of the start of its tools, of its system message
+     * and of its first user message, and of that whole message, with the
+     * size of the body. A token is left out when the body has nothing for
+     * it. These edits rewrite only those two members in the body's text:
+     * every other byte is sent as it was given, so a number keeps all its
+     * digits.
      *
      * Every other request is sealed and sent as it was given, without a
      * cache scope: any other path, method or content type, and a JSON body
-     * that is not an object. The client's own secret is never added to
-     * such a request. A `user_cache_secret` member that the caller put in
-     * such a body is not removed: it is sent as written, inside the sealed
-     * body, to the verified replica and to no one else.
+     * that is not an object. Nothing that is derived from the client's
+     * secret is added to such a request. A `user_cache_secret` member that
+     * the caller put in such a body is not changed: it is sent as written,
+     * inside the sealed body, to the verified replica and to no one else.
      *
-     * **Replicas.** The replicas that the gateway named for the request's
-     * caller are tried in an order that the cache prefix fixes, or in a
-     * random order for a request without one, and the first that verifies
-     * is used; one that no longer verifies is forgotten for that caller.
-     * A caller without a replica asks the gateway for one: the request for
+     * **Replicas.** The client remembers one replica for each model and
+     * each value of the cache hints without the size of the body, for the
+     * 1024 that it used last, and for the model alone for a request without
+     * hints. The remembered replica is used while it verifies, and is
+     * forgotten when it no longer does. A request that none is remembered
+     * for asks the gateway for one: the request for
      * it carries the model, the `Authorization` header and the cache
-     * prefix, and a replica that cannot be verified, or that the client's
+     * hints, and a replica that cannot be verified, or that the client's
      * verification check rejects, is left out of the next answer, for at
-     * most 3 answers. With [GatewayOptions.catalog], the replicas are those
-     * of the model's entry instead, for every caller, and at most 16 are
-     * tried. If the gateway answers that it routed the request
+     * most 3 answers. With [GatewayOptions.catalog], the hosts of the
+     * model's entry are tried instead, in a random order, and at most
+     * 16 of them. If the gateway answers that it routed the request
      * to another replica, which cannot open it, that replica is verified in
-     * the same way and the request is sealed to it and sent again, up to 3
+     * the same way, is remembered in place of the first, and the request is
+     * sealed to it and sent again, up to 3
      * times; and a request is sent once more after a replica turns out not
      * to hold its attested key and has been verified again. So one call can
      * send a request up to 8 times, each time sealed to a replica that
@@ -253,8 +253,9 @@ public class GatewayHttpClient private constructor(
      * The client keeps the verifications and the connections of the 256
      * replicas that it used last, and of any other that is in use: a
      * replica is in use until the response of every request to it is
-     * closed, so close each response. A replica that it lets go is let go
-     * for every caller, and is verified again before it is used again.
+     * closed, so close each response. A replica that it lets go is
+     * forgotten for every request, and is verified again before it is used
+     * again.
      *
      * A response without a body of its own to seal is not authenticated:
      * an error status that the gateway answers by itself is returned as it

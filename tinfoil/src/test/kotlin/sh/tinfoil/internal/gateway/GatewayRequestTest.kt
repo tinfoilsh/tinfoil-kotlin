@@ -17,10 +17,9 @@ import sh.tinfoil.ConfigurationException
 import sh.tinfoil.internal.transport.JsonObjectText
 import sh.tinfoil.internal.transport.UserCacheSecret
 import sh.tinfoil.testing.containsText
+import sh.tinfoil.testing.sentCacheSalt
+import sh.tinfoil.testing.sentCacheSecret
 import java.net.ProtocolException
-import java.util.Base64
-import javax.crypto.Mac
-import javax.crypto.spec.SecretKeySpec
 import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -61,34 +60,18 @@ class GatewayRequestTest {
 
     private fun PreparedRequest.text(): String = request.body!!.bytes().toString(Charsets.UTF_8)
 
-    private fun PreparedRequest.salt(): String? =
-        (Json.parseToJsonElement(text()).jsonObject[GatewayRequest.CACHE_SALT_FIELD] as? JsonPrimitive)?.content
+    /** The string that the body that is sent has for the member [name], or null. */
+    private fun PreparedRequest.member(name: String): String? =
+        (Json.parseToJsonElement(text()).jsonObject[name] as? JsonPrimitive)?.content
 
-    private fun PreparedRequest.prefixHeader(): String? = request.header(GatewayRequest.CACHE_PREFIX_HEADER)
+    private fun PreparedRequest.secret(): String? = member(UserCacheSecret.FIELD)
 
-    /** A token of [header] and [payload], each in base64url without padding, and a third part that is taken as it is. */
-    private fun token(header: String = TOKEN_HEADER, payload: String = TOKEN_PAYLOAD, signature: String = TOKEN_SIGNATURE): String {
-        val encoder = Base64.getUrlEncoder().withoutPadding()
-        return encoder.encodeToString(header.toByteArray()) + "." + encoder.encodeToString(payload.toByteArray()) + "." + signature
-    }
+    private fun PreparedRequest.salt(): String? = member(UserCacheSecret.SALT_FIELD)
 
-    private fun hmac(key: ByteArray, data: ByteArray): ByteArray =
-        Mac.getInstance("HmacSHA256").apply { init(SecretKeySpec(key, "HmacSHA256")) }.doFinal(data)
+    private fun PreparedRequest.hintsHeader(): String? = request.header(GatewayRequest.CACHE_HINTS_HEADER)
 
-    /**
-     * The salt and the prefix of [SPEC_BODY] for [identity], worked out
-     * here: the two keys that HKDF derives from the secret, salted with
-     * [identity], and the HMAC of [SPEC_INPUT] under the second.
-     */
-    private fun scopeOf(identity: String): Pair<String?, String?> {
-        fun derived(domain: String) = hmac(hmac(identity.toByteArray(), SECRET.toByteArray()), domain.toByteArray() + 1.toByte())
-        val salt = Base64.getUrlEncoder().withoutPadding().encodeToString(derived("tinfoil/client-cache-salt/v2"))
-        return salt to hmac(derived("tinfoil/client-cache-route/v3"), SPEC_INPUT).joinToString("") { "%02x".format(it) }
-    }
-
-    /** The salt and the prefix that [SPEC_BODY] is sent with under [credential]. */
-    private fun scopeUnder(credential: String): Pair<String?, String?> =
-        prepare(SPEC_BODY, authorization = "Bearer $credential").let { it.salt() to it.prefixHeader() }
+    /** The request's cache hints without the size of its body. */
+    private fun PreparedRequest.tokens(): String = cacheHints.substringBefore(CacheHints.SIZE_MEMBER)
 
     private fun assertRefused(message: String, block: () -> Unit) {
         val error = assertFailsWith<ConfigurationException>(message) { block() }
@@ -98,13 +81,15 @@ class GatewayRequestTest {
     // The cache scope.
 
     @Test
-    fun theSaltAndThePrefixAreThoseOfTheSharedVector() {
+    fun theBodyAndTheHintsAreThoseOfTheSharedVectors() {
         val prepared = prepare(SPEC_BODY)
+        assertEquals(SPEC_SECRET, prepared.secret())
         assertEquals(SPEC_SALT, prepared.salt())
-        assertEquals(SPEC_PREFIX, prepared.prefixHeader())
-        assertEquals(SPEC_PREFIX, prepared.cachePrefix)
+        assertEquals(SPEC_HINTS, prepared.hintsHeader())
+        assertEquals(SPEC_HINTS, prepared.cacheHints)
         assertEquals(
-            """{"model":"test-model","prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"}],"cache_salt":"$SPEC_SALT"}""",
+            """{"model":"test-model","prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"}],""" +
+                """"user_cache_secret":"$SPEC_SECRET","cache_salt":"$SPEC_SALT"}""",
             prepared.text(),
         )
         assertEquals("test-model", prepared.model)
@@ -118,157 +103,89 @@ class GatewayRequestTest {
         for (contentType in listOf("application/json", "application/json; charset=utf-8", "Application/JSON;charset=UTF-8")) {
             val prepared = prepare(SPEC_BODY, contentType = contentType)
             assertEquals(SPEC_SALT, prepared.salt(), contentType)
-            assertEquals(SPEC_PREFIX, prepared.prefixHeader(), contentType)
+            assertEquals(SPEC_HINTS, prepared.hintsHeader(), contentType)
         }
     }
 
     @Test
-    fun eachApiKeyScopesItsOwnCacheAndRoutesOnItsOwnPrefix() {
-        val none = prepare(SPEC_BODY, authorization = null)
-        assertEquals("F2pNViQ1aUPagy4IE_5pVQqz2FJKADsdYuTEsV0tFes", none.salt())
-        assertEquals("153071841b8fbc30239f4c25589893c71cb4965b7d4bb05ef15ffdaa2b145d6a", none.prefixHeader())
-        val other = prepare(SPEC_BODY, authorization = "Bearer other-api-key")
-        assertEquals("zlArt19s_3JHN2HOFliwIKR0zrkQ7nQzPUZlMTXzmdI", other.salt())
-        assertEquals("7abfe128bdb6a7587af0f607f068e023ac4fd39dae4764be071b53c0ddc643e7", other.prefixHeader())
-        // Only the credential of a bearer token counts, whatever the case of
-        // the scheme and the space around it.
-        for (authorization in listOf("bearer test-api-key", "BEARER  test-api-key")) {
-            assertEquals(SPEC_SALT, prepare(SPEC_BODY, authorization = authorization).salt(), authorization)
-            assertEquals(SPEC_PREFIX, prepare(SPEC_BODY, authorization = authorization).prefixHeader(), authorization)
-        }
-        for (authorization in listOf("Basic test-api-key", "Bearertest-api-key", "Bearer")) {
-            assertEquals(none.salt(), prepare(SPEC_BODY, authorization = authorization).salt(), authorization)
-            assertEquals(none.prefixHeader(), prepare(SPEC_BODY, authorization = authorization).prefixHeader(), authorization)
-        }
-        // The first Authorization header is the one that is read.
-        val two = prepare(SPEC_BODY, authorization = null, headers = listOf("Authorization" to "Bearer test-api-key", "Authorization" to "Bearer other-api-key"))
-        assertEquals(SPEC_SALT, two.salt())
-    }
-
-    @Test
-    fun theBearerCredentialIsReadAsTheSchemeAllows() {
-        val credential = GatewayRequest.CacheScope::bearerCredential
-        assertEquals("test-api-key", credential("Bearer test-api-key"))
-        assertEquals("test-api-key", credential("bearer test-api-key"))
-        assertEquals("test-api-key", credential(" BEARER  test-api-key "))
-        assertEquals("a b", credential("Bearer a b"))
-        for (authorization in listOf("", "Basic test-api-key", "Bearertest-api-key", "Bearer", " Bearer ", "Token x")) {
-            assertEquals("", credential(authorization), authorization)
-        }
-    }
-
-    @Test
-    fun anAccessTokenScopesTheCacheOfItsSubject() {
-        assertEquals(SPEC_SALT to SPEC_PREFIX, scopeOf("test-api-key"), "the derivation that this test repeats is the client's")
-        val tokens = mapOf(
-            "the type at+jwt" to SPEC_TOKEN,
-            "the type application/AT+JWT, other claims and another signature" to SPEC_RENEWED_TOKEN,
-            "another signature alone" to token(signature = "YW5vdGhlcg"),
-            "a header that names the type alone" to token(header = TYPE_ALONE),
-            "a subject that is written with an escape" to token(payload = """{"sub":"test\u002dapi-key"}"""),
-        )
-        for ((what, token) in tokens) {
-            assertEquals(SPEC_SALT to SPEC_PREFIX, scopeUnder(token), what)
-        }
-        // Another subject has the scope of an API key that is spelled as
-        // it is, and a subject is taken as the bytes of its characters.
-        assertEquals(scopeUnder("other-api-key"), scopeUnder(token(payload = """{"sub":"other-api-key"}""")))
-        assertEquals(scopeOf("other-api-key"), scopeUnder("other-api-key"))
-        for (payload in listOf("{\"sub\":\"caf\u00e9\"}", """{"sub":"caf\u00e9"}""")) {
-            assertEquals(scopeOf("caf\u00e9"), scopeUnder(token(payload = payload)), payload)
-        }
-    }
-
-    @Test
-    fun aCredentialThatIsNoAccessTokenScopesItsOwnCache() {
-        val typedJwt = "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0LWFwaS1rZXkifQ.c2lnbmF0dXJl"
-        assertEquals("wS6mF4GzU9UiBmthT1fFGDhL0PAgBaPW2pGIs1BID9k", scopeUnder(typedJwt).first)
-        val paddedHeader = Base64.getUrlEncoder().encodeToString(TYPE_ALONE.toByteArray())
-        assertTrue(paddedHeader.endsWith("="), paddedHeader)
-        val credentials = mapOf(
-            "a type that is not at+jwt" to typedJwt,
-            "an empty third part" to token(signature = ""),
-            "a third part that is not base64url" to token(signature = "$TOKEN_SIGNATURE*"),
-            "a padded third part" to token(signature = "c2k="),
-            "a padded header" to paddedHeader + "." + token().substringAfter('.'),
-            "an empty header" to "." + token().substringAfter('.'),
-            "two parts" to token(signature = "").removeSuffix("."),
-            "four parts" to token(signature = "$TOKEN_SIGNATURE.$TOKEN_SIGNATURE"),
-            "a header that is not JSON" to token(header = "not JSON"),
-            "a header without a type" to token(header = """{"alg":"ES256"}"""),
-            "a type under another name" to token(header = """{"TYP":"at+jwt"}"""),
-            "a type that is not a string" to token(header = """{"typ":["at+jwt"]}"""),
-            "a payload without a subject" to token(payload = """{"exp":1}"""),
-            "an empty subject" to token(payload = """{"sub":""}"""),
-            "a subject that is not a string" to token(payload = """{"sub":7}"""),
-            "a payload that is not an object" to token(payload = """["sub"]"""),
-        )
-        for ((what, credential) in credentials) {
-            assertEquals(scopeOf(credential), scopeUnder(credential), what)
+    fun noCredentialEntersWhatIsDerived() {
+        val accessToken = "eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCJ9.eyJzdWIiOiJ0ZXN0LWFwaS1rZXkiLCJleHAiOjF9.c2lnbmF0dXJl"
+        val credentials = listOf(null, "Bearer test-api-key", "Bearer other-api-key", "Bearer $accessToken", "Basic dXNlcjpwYXNzd29yZA==")
+        for (authorization in credentials) {
+            val prepared = prepare(SPEC_BODY, authorization = authorization)
+            assertEquals(SPEC_SECRET, prepared.secret(), authorization)
+            assertEquals(SPEC_SALT, prepared.salt(), authorization)
+            assertEquals(SPEC_HINTS, prepared.hintsHeader(), authorization)
+            assertEquals(authorization, prepared.request.header("Authorization"), "the credential is sent as it was given")
         }
     }
 
     @Test
     fun aSecretInTheBodyIsUsedInPlaceOfTheClients() {
         val own = prepare("""{"model":"test-model","user_cache_secret":"end-user"}""", secret = "client-secret")
-        assertEquals("ok_acKhkRMWJQTyOkqE_pywND0Nl8Ha1DU8lDakAV3c", own.salt())
-        assertEquals("""{"model":"test-model","cache_salt":"ok_acKhkRMWJQTyOkqE_pywND0Nl8Ha1DU8lDakAV3c"}""", own.text())
-        assertNull(own.prefixHeader(), "a request without a prompt has no prefix")
-        assertEquals("", own.cachePrefix)
-        assertEquals(own.salt(), prepare("""{"model":"test-model"}""", secret = "end-user").salt())
-        assertNotEquals(own.salt(), prepare("""{"model":"test-model"}""", secret = "client-secret").salt())
+        assertEquals(
+            """{"model":"test-model","user_cache_secret":"${sentCacheSecret("end-user")}","cache_salt":"${sentCacheSalt("end-user")}"}""",
+            own.text(),
+        )
+        val same = prepare("""{"model":"test-model"}""", secret = "end-user")
+        assertEquals(own.secret(), same.secret())
+        assertEquals(own.salt(), same.salt())
+        assertEquals(own.tokens(), same.tokens())
+        val client = prepare("""{"model":"test-model"}""", secret = "client-secret")
+        assertNotEquals(own.secret(), client.secret())
+        assertNotEquals(own.salt(), client.salt())
+        assertNotEquals(own.tokens(), client.tokens())
     }
 
     @Test
-    fun aSecretInTheBodyThatIsEmptyOrNotAStringLeavesTheClientsAndIsRemoved() {
+    fun aSecretInTheBodyThatIsEmptyOrNotAStringLeavesTheClientsAndIsReplaced() {
         for (value in listOf("\"\"", "null", "7", "true", "[\"s\"]", "{\"s\":1}")) {
             val prepared = prepare("""{"model":"m","user_cache_secret":$value,"prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"}]}""")
-            assertEquals(SPEC_SALT, prepared.salt(), value)
             assertEquals(
-                """{"model":"m","prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"}],"cache_salt":"$SPEC_SALT"}""",
+                """{"model":"m","user_cache_secret":"$SPEC_SECRET","prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"}],""" +
+                    """"cache_salt":"$SPEC_SALT"}""",
                 prepared.text(),
                 value,
             )
-            assertEquals(SPEC_PREFIX, prepared.prefixHeader(), value)
+            assertEquals(SPEC_HINTS.substringBefore(CacheHints.SIZE_MEMBER), prepared.tokens(), value)
         }
     }
 
     @Test
     fun theSecretIsDecodedAsJsonBeforeItIsUsed() {
+        val root = "s\u00e9cr\ud83d\ude00et \"q\""
         val escaped = prepare("""{"model":"m","user_cache_secret":"s\u00e9cr\ud83d\ude00et \"q\"","prompt_cache_key":"k","messages":[{"n":12345678901234567890}]}""")
-        assertEquals("BZqxEVliBjlwolbN3TQ8F56iSRu-nqe1us2BC7aLGjI", escaped.salt())
-        assertEquals("f986837d2a729a85c911f9a1a2fb2cf90ccb553745da7d41f9f0f65fa1c51c38", escaped.prefixHeader())
         assertEquals(
-            """{"model":"m","prompt_cache_key":"k","messages":[{"n":12345678901234567890}],"cache_salt":"BZqxEVliBjlwolbN3TQ8F56iSRu-nqe1us2BC7aLGjI"}""",
+            """{"model":"m","user_cache_secret":"${sentCacheSecret(root)}","prompt_cache_key":"k","messages":[{"n":12345678901234567890}],""" +
+                """"cache_salt":"${sentCacheSalt(root)}"}""",
             escaped.text(),
         )
         // The same secret, written without escapes.
         val literal = prepare("{\"model\":\"m\",\"user_cache_secret\":\"s\u00e9cr\ud83d\ude00et \\\"q\\\"\",\"prompt_cache_key\":\"k\",\"messages\":[{\"n\":12345678901234567890}]}")
         assertEquals(escaped.salt(), literal.salt())
-        assertEquals(escaped.prefixHeader(), literal.prefixHeader())
+        assertEquals(escaped.tokens(), literal.tokens())
         // Half of a surrogate pair decodes to the replacement character.
         val lone = prepare("""{"model":"m","user_cache_secret":"\ud800x","prompt_cache_key":"k","messages":["a"]}""")
-        assertEquals("Nc6FhbixNoj6_fAiw4jaBnYGPQI0UDbvuKZOBpbp_34", lone.salt())
-        assertEquals("043772b6a69b144c17bef600db6830a5b37281338484768eb4c3e527b488db19", lone.prefixHeader())
-        assertEquals(lone.salt(), prepare("""{"model":"m","user_cache_secret":"\ufffdx"}""").salt())
+        assertEquals(sentCacheSalt("\ufffdx"), lone.salt())
+        assertEquals(lone.tokens(), prepare("""{"model":"m","user_cache_secret":"\ufffdx","prompt_cache_key":"k","messages":["a"]}""").tokens())
         // The client's own secret is used as UTF-8, and a member is read
         // by its name and its value as they are once decoded.
-        val client = prepare("""{"model":"m","prompt_cache_k\u0065y":"esc\u0061ped","messages":["a"]}""", secret = "s\u00e9cret-\u00fc", authorization = "Bearer k")
-        assertEquals("hcadFQxoT8ptw2l0i7UnzviSO9XismSdTAaNP84lK1Q", client.salt())
-        assertEquals("c9bd22c2ff8986d8df461a878a0e2755058c945ce09cb41e7b0c31ad6882caa1", client.prefixHeader())
+        val client = prepare("""{"model":"m","prompt_cache_k\u0065y":"esc\u0061ped","messages":["a"]}""", secret = "s\u00e9cret-\u00fc")
+        assertEquals(sentCacheSecret("s\u00e9cret-\u00fc"), client.secret())
+        assertEquals(
+            prepare("""{"model":"m","prompt_cache_key":"escaped","messages":["a"]}""", secret = "s\u00e9cret-\u00fc").tokens(),
+            client.tokens(),
+        )
     }
 
     @Test
-    fun aPrefixThatTheCallerSetIsReplacedWhenTheCacheIsScopedAndKeptOtherwise() {
-        val caller = listOf(GatewayRequest.CACHE_PREFIX_HEADER to "the-callers-prefix")
-        assertEquals(SPEC_PREFIX, prepare(SPEC_BODY, headers = caller).prefixHeader())
-        val none = prepare("""{"model":"m"}""", headers = caller)
-        assertNull(none.prefixHeader())
-        assertEquals("", none.cachePrefix)
+    fun hintsThatTheCallerSetAreReplacedWhenTheCacheIsScopedAndKeptOtherwise() {
+        val caller = listOf(GatewayRequest.CACHE_HINTS_HEADER to "the-callers-hints")
+        assertEquals(SPEC_HINTS, prepare(SPEC_BODY, headers = caller).hintsHeader())
         val elsewhere = prepare(SPEC_BODY, path = "/v1/embeddings", headers = caller)
-        assertEquals("the-callers-prefix", elsewhere.prefixHeader())
-        assertEquals("the-callers-prefix", elsewhere.cachePrefix)
-        assertRefused("requests must not set the X-Tinfoil-Cache-Prefix header more than once") {
+        assertEquals("the-callers-hints", elsewhere.hintsHeader())
+        assertEquals("the-callers-hints", elsewhere.cacheHints)
+        assertRefused("requests must not set the X-Tinfoil-Cache-Hints header more than once") {
             prepare(SPEC_BODY, headers = caller + caller)
         }
     }
@@ -277,35 +194,37 @@ class GatewayRequestTest {
 
     @Test
     fun onlyTheTwoMembersAreRewrittenAndEveryOtherByteIsKept() {
-        // SALT stands for the salt, as a JSON string.
+        // SECRET and SALT stand for the two values, each as a JSON string.
         val rewrites = mapOf(
-            "{}" to "{\"cache_salt\":SALT}",
-            " {\n} " to " {\n\"cache_salt\":SALT} ",
-            """{"user_cache_secret":"s"}""" to "{\"cache_salt\":SALT}",
-            """{"user_cache_secret":"s","model":"m"}""" to "{\"model\":\"m\",\"cache_salt\":SALT}",
-            """{"model":"m","user_cache_secret":"s"}""" to "{\"model\":\"m\",\"cache_salt\":SALT}",
-            """{"a":1,"user_cache_secret":"s","b":2}""" to "{\"a\":1,\"b\":2,\"cache_salt\":SALT}",
+            "{}" to "{\"user_cache_secret\":SECRET,\"cache_salt\":SALT}",
+            " {\n} " to " {\n\"user_cache_secret\":SECRET,\"cache_salt\":SALT} ",
+            """{"user_cache_secret":"s"}""" to "{\"user_cache_secret\":SECRET,\"cache_salt\":SALT}",
+            """{"user_cache_secret":"s","model":"m"}""" to "{\"user_cache_secret\":SECRET,\"model\":\"m\",\"cache_salt\":SALT}",
+            """{"model":"m","user_cache_secret":"s"}""" to "{\"model\":\"m\",\"user_cache_secret\":SECRET,\"cache_salt\":SALT}",
+            """{"a":1,"user_cache_secret":"s","b":2}""" to "{\"a\":1,\"user_cache_secret\":SECRET,\"b\":2,\"cache_salt\":SALT}",
             """{ "a" : 12345678901234567890 , "user_cache_secret" : "s" , "model":"m" }""" to
-                "{ \"a\" : 12345678901234567890  , \"model\":\"m\" ,\"cache_salt\":SALT}",
-            "{\n  \"user_cache_secret\": \"s\",\n  \"n\": 1.0e+400\n}" to "{\n  \n  \"n\": 1.0e+400\n,\"cache_salt\":SALT}",
-            """{"cache_salt":"the caller's","model":"m"}""" to "{\"cache_salt\":SALT,\"model\":\"m\"}",
-            """{"model":"m", "cache_salt" : {"x":[1]} ,"user_cache_secret":"s"}""" to "{\"model\":\"m\", \"cache_salt\" : SALT }",
-            """{"user_cache_secret":"s","cache_salt":null}""" to "{\"cache_salt\":SALT}",
+                "{ \"a\" : 12345678901234567890 , \"user_cache_secret\" : SECRET , \"model\":\"m\" ,\"cache_salt\":SALT}",
+            "{\n  \"user_cache_secret\": \"s\",\n  \"n\": 1.0e+400\n}" to "{\n  \"user_cache_secret\": SECRET,\n  \"n\": 1.0e+400\n,\"cache_salt\":SALT}",
+            """{"cache_salt":"the caller's","model":"m"}""" to "{\"cache_salt\":SALT,\"model\":\"m\",\"user_cache_secret\":SECRET}",
+            """{"model":"m", "cache_salt" : {"x":[1]} ,"user_cache_secret":"s"}""" to "{\"model\":\"m\", \"cache_salt\" : SALT ,\"user_cache_secret\":SECRET}",
+            """{"user_cache_secret":"s","cache_salt":null}""" to "{\"user_cache_secret\":SECRET,\"cache_salt\":SALT}",
             """{"us\u0065r_cache_secret":"s","n":{"user_cache_secret":"kept","cache_salt":"kept"}}""" to
-                "{\"n\":{\"user_cache_secret\":\"kept\",\"cache_salt\":\"kept\"},\"cache_salt\":SALT}",
-            """{"model":"m","c\u0061che_salt":0}""" to "{\"model\":\"m\",\"c\\u0061che_salt\":SALT}",
+                "{\"us\\u0065r_cache_secret\":SECRET,\"n\":{\"user_cache_secret\":\"kept\",\"cache_salt\":\"kept\"},\"cache_salt\":SALT}",
+            """{"model":"m","c\u0061che_salt":0}""" to "{\"model\":\"m\",\"c\\u0061che_salt\":SALT,\"user_cache_secret\":SECRET}",
         )
-        val ofTheClients = prepare("{}", authorization = null).salt()
-        val ofTheBodys = prepare("{}", secret = "s", authorization = null).salt()
-        assertNotEquals(ofTheClients, ofTheBodys)
         for ((body, expected) in rewrites) {
-            val salt = if (body.contains("\"s\"")) ofTheBodys else ofTheClients
-            assertEquals(expected.replace("SALT", "\"$salt\""), prepare(body, authorization = null).text(), body)
+            // The body's own secret, where it has one, and the client's otherwise.
+            val root = if (body.contains("\"s\"")) "s" else SECRET
+            assertEquals(
+                expected.replace("SECRET", "\"${sentCacheSecret(root)}\"").replace("SALT", "\"${sentCacheSalt(root)}\""),
+                prepare(body).text(),
+                body,
+            )
         }
     }
 
     @Test
-    fun aRewrittenBodyMeansWhatTheOriginalDidWithoutTheSecretAndWithTheSalt() {
+    fun aRewrittenBodyMeansWhatTheOriginalDidWithTheTwoMembersSet() {
         val random = Random(20261118)
         val values = listOf("1", "-0.5e10", "12345678901234567890123", "\"x\"", "null", "true", "[1,[2,{\"a\":[]}]]", "{\"model\":\"n\",\"cache_salt\":1}", "\"\"")
         val spaces = listOf("", " ", "\n", "\t ", "\r\n")
@@ -320,12 +239,15 @@ class GatewayRequestTest {
             val sent = prepare(body).text()
             val before = Json.parseToJsonElement(body).jsonObject
             val after = Json.parseToJsonElement(sent).jsonObject
-            assertFalse(after.containsKey(UserCacheSecret.FIELD), body)
-            val salt = (after[GatewayRequest.CACHE_SALT_FIELD] as JsonPrimitive).content
-            assertTrue(Regex("[A-Za-z0-9_-]{43}").matches(salt), sent)
-            assertEquals(JsonObject(before - UserCacheSecret.FIELD - GatewayRequest.CACHE_SALT_FIELD), JsonObject(after - GatewayRequest.CACHE_SALT_FIELD), body)
+            // A string of the body's own is the secret; any other value is none.
+            val root = (before[UserCacheSecret.FIELD] as? JsonPrimitive)?.takeIf { it.isString }?.content.orEmpty().ifEmpty { SECRET }
+            val scope = mapOf(
+                UserCacheSecret.FIELD to JsonPrimitive(sentCacheSecret(root)),
+                UserCacheSecret.SALT_FIELD to JsonPrimitive(sentCacheSalt(root)),
+            )
+            assertEquals(JsonObject(before + scope), after, body)
             // The members that stay keep their order, and the scanner still reads one object.
-            assertEquals((before.keys - UserCacheSecret.FIELD - GatewayRequest.CACHE_SALT_FIELD).toList(), (after.keys - GatewayRequest.CACHE_SALT_FIELD).toList(), body)
+            assertEquals((before.keys - scope.keys).toList(), (after.keys - scope.keys).toList(), body)
             assertTrue(JsonObjectText.members(sent.toByteArray()) { _, _, _, _ -> } >= 0, sent)
         }
     }
@@ -336,10 +258,12 @@ class GatewayRequestTest {
         val own = "the-end-users-own-secret-0123456789"
         for (body in listOf(SPEC_BODY, """{"model":"m","user_cache_secret":"$own","messages":["a"]}""")) {
             val prepared = prepare(body, secret = secret)
-            val everything = prepared.request.body!!.bytes() + prepared.request.headers.toString().toByteArray()
+            val headers = prepared.request.headers.toString().toByteArray()
+            val everything = prepared.request.body!!.bytes() + headers
             assertFalse(everything.containsText(secret), body)
             assertFalse(everything.containsText(own), body)
-            assertFalse(everything.containsText(UserCacheSecret.FIELD), body)
+            // What is derived from the secret is for the replica, in the body, and not for the gateway.
+            assertFalse(headers.containsText(prepared.secret()!!) || headers.containsText(prepared.salt()!!), body)
         }
     }
 
@@ -350,10 +274,10 @@ class GatewayRequestTest {
             val prepared = prepare(body, path = path)
             assertEquals(body, prepared.text(), path)
             assertEquals("m", prepared.model)
-            assertNull(prepared.prefixHeader())
+            assertNull(prepared.hintsHeader())
         }
         for (path in listOf("/v1/chat/completions", "/v1/completions", "/v1/responses", "/chat/completions", "/proxy/v2/responses")) {
-            assertFalse(prepare(body, path = path).text().contains("user_cache_secret"), path)
+            assertEquals(sentCacheSecret("s"), prepare(body, path = path).secret(), path)
         }
     }
 
@@ -801,31 +725,10 @@ class GatewayRequestTest {
     private companion object {
         const val SECRET = "test-secret"
         const val SPEC_BODY = """{"model":"test-model","prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"}]}"""
-        const val SPEC_SALT = "DpKycpNLBpMrAyjpNCVBx66rSpZVwsZJPz5Ty66bBy8"
-        const val SPEC_PREFIX = "bb740d0959bbedefd64313c549e35475238b35a15920b0e05745a5e7a1895ec0"
-
-        /**
-         * What the prefix of [SPEC_BODY] covers: its cache key, no tools,
-         * no system message and its user message, each behind its length
-         * in four bytes.
-         */
-        val SPEC_INPUT = "\u0000\u0000\u0000\u0004spec".toByteArray() + ByteArray(8) +
-            "\u0000\u0000\u0000\u0009\u0000\u0000\u0000\u0005hello".toByteArray()
-
-        // Two access tokens of the subject test-api-key: the second names
-        // its type as application/AT+JWT, and has other claims and another
-        // signature.
-        const val SPEC_TOKEN = "eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCJ9.eyJzdWIiOiJ0ZXN0LWFwaS1rZXkiLCJleHAiOjF9.c2lnbmF0dXJl"
-        const val SPEC_RENEWED_TOKEN =
-            "eyJhbGciOiJFUzI1NiIsInR5cCI6ImFwcGxpY2F0aW9uL0FUK0pXVCJ9.eyJleHAiOjIsInN1YiI6InRlc3QtYXBpLWtleSJ9.YW5vdGhlciBzaWduYXR1cmU"
-
-        // The parts of an access token of that subject.
-        const val TOKEN_HEADER = """{"alg":"ES256","typ":"at+jwt"}"""
-        const val TOKEN_PAYLOAD = """{"sub":"test-api-key"}"""
-        const val TOKEN_SIGNATURE = "c2lnbmF0dXJl"
-
-        /** A header whose text in base64url does not fill its last group, so that it can be padded. */
-        const val TYPE_ALONE = """{"typ":"at+jwt"}"""
+        const val SPEC_SECRET = "KqdnLRGE_WzkenhJak71wArWVJYxTL01IFGkqxcX3Q4"
+        const val SPEC_SALT = "F2pNViQ1aUPagy4IE_5pVQqz2FJKADsdYuTEsV0tFes"
+        const val SPEC_HINTS = "v=1; p=2887dac03c29918ecc3f73d87cbdcb32; k=51bdb59471bd66de059ebb31078d37a3; " +
+            "u=547ca5cd239b55d21b629ae556826be4; c=36a2a06026fdd9f98935dbc585c5c944; n=95"
         val JSON = "application/json".toMediaType()
     }
 }

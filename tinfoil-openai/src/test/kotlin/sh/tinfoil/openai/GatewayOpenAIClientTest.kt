@@ -24,6 +24,8 @@ import sh.tinfoil.GatewayHttpClient
 import sh.tinfoil.ModelPin
 import sh.tinfoil.testing.TestGateway
 import sh.tinfoil.testing.containsText
+import sh.tinfoil.testing.sentCacheMembers
+import sh.tinfoil.testing.sentCacheSecret
 import sh.tinfoil.tinfoilException
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -112,7 +114,7 @@ class GatewayOpenAIClientTest {
         gateway.serve("a-model" to ("tinfoilsh/a-model" to listOf("a.example")))
         gateway.answer = { it.reply(completionJson("sealed answer")) }
         val client = client(tinfoilEvents = setOf(TinfoilEvent.WEB_SEARCH))
-        // Long enough for the request to have a cache prefix.
+        // Longer than what one token of the cache hints covers of it.
         val prompt = "a-prompt-that-must-not-be-seen-on-the-wire".repeat(100)
 
         val answer = client.openAI.chat().completions().create(params(prompt))
@@ -129,9 +131,10 @@ class GatewayOpenAIClientTest {
         assertEquals("web_search", received.request.getHeader("X-Tinfoil-Events"))
         assertFalse(received.wire.containsText(prompt), "the prompt was sent in the clear")
         val text = received.text!!
-        assertTrue(text.contains(prompt) && Regex(""","cache_salt":"[A-Za-z0-9_-]{43}"}$""").containsMatchIn(text), text)
-        assertFalse(text.contains("user_cache_secret"))
-        assertEquals(64, received.request.getHeader("X-Tinfoil-Cache-Prefix")!!.length)
+        assertTrue(text.contains(prompt) && text.endsWith(""",${sentCacheMembers("test-secret")}}"""), text)
+        // The partition, the first user message within its budget, and the whole of it.
+        val hints = received.request.getHeader("X-Tinfoil-Cache-Hints")!!
+        assertTrue(Regex("v=1; p=[0-9a-f]{32}; u=[0-9a-f]{32}; c=[0-9a-f]{32}; n=[0-9]+").matches(hints), hints)
         assertEquals("Client(baseUrl=${gateway.baseUrl}v1/)", client.toString())
     }
 
@@ -139,7 +142,7 @@ class GatewayOpenAIClientTest {
     fun anAsyncCompletionAndAStreamedOneAreOpenedAsTheyArrive() = test {
         gateway.serve("a-model" to ("tinfoilsh/a-model" to listOf("a.example", "b.example")))
         val client = client()
-        // Long enough to have a cache prefix, which keeps a conversation on one replica.
+        // One conversation, which its cache hints keep on one replica.
         val conversation = params("a long prompt ".repeat(400))
         gateway.answer = { it.reply(completionJson("async")) }
         assertEquals("async", client.openAIAsync.chat().completions().create(conversation).await().choices().single().message().content().get())
@@ -185,13 +188,12 @@ class GatewayOpenAIClientTest {
         client.openAI.chat().completions().create(scoped)
         client.openAI.chat().completions().create(params())
 
-        val salts = gateway.received.map { Regex("\"cache_salt\":\"([A-Za-z0-9_-]{43})\"").find(it.text!!)!!.groupValues[1] }
-        assertEquals(2, salts.toSet().size)
+        val secrets = gateway.received.map { Regex("\"user_cache_secret\":\"([A-Za-z0-9_-]{43})\"").find(it.text!!)!!.groupValues[1] }
+        assertEquals(listOf(sentCacheSecret(own), sentCacheSecret("the-clients-secret-0123456789")), secrets)
         for (received in gateway.received) {
             val everything = received.wire + received.plaintext!! + received.request.headers.toString().toByteArray()
             assertFalse(everything.containsText(own))
             assertFalse(everything.containsText("the-clients-secret-0123456789"))
-            assertFalse(everything.containsText("user_cache_secret"))
         }
     }
 

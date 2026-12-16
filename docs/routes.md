@@ -69,12 +69,12 @@ endorses, so the gateway forwards a body that it cannot read. It does read
 everything else: the URL, the headers, the API key among them, and the name
 of the model.
 
-The gateway selects the replica. A request whose caller, which is its model
-together with its `Authorization` header, has no verified replica yet asks
+The gateway selects the replica. A request that the client remembers no
+replica for asks
 the gateway for one, and the gateway answers with the replica's attestation
 document and with the label that it names the replica by. The client
-verifies that document under its own policy before it seals anything, keeps
-the replicas that the gateway names for each caller, and follows the gateway
+verifies that document under its own policy before it seals anything,
+remembers the replica for the requests that follow it, and follows the gateway
 when it routes a request to another replica. A label is never resolved or
 connected to. Creating a client does no network I/O: a gateway that cannot
 be reached fails the first request.
@@ -127,7 +127,7 @@ unrelated owners.
 
 The gateway client verifies each model's replicas separately, so its
 `ensureVerified(model)` and `reverify(model)` take the model. They verify a
-replica that the gateway selects for a caller without a credential, since
+replica that the gateway selects without a credential or cache hints, since
 no request asks for them. `reverify` verifies again the replica that
 `ensureVerified` would return for the model. When that replica fails with an
 `AttestationException`, its verification is withdrawn and `reverify` moves
@@ -138,14 +138,20 @@ the client has tried to verify and still keeps, with its host, which is the
 label that the gateway names it by, the models requested through it, its
 `current` verification, which follows the rule of `currentVerification()`
 for that replica, and its `lastAttempt`. The client keeps the 256 replicas
-that it used last, failed ones included; one that it lets go is let go for
-every caller, and is verified again before it is used again.
+that it used last, failed ones included; one that it lets go is forgotten
+for every request, and is verified again before it is used again.
 
-A caller can choose the replicas itself, with the `catalog` option: a
+The client remembers one replica for each model and each value of a
+request's cache hints, apart from the size of its body, so a later turn of a
+conversation goes to the replica of the first; a credential is no part of
+what it remembers. A caller can choose the replicas itself, with the
+`catalog` option: a
 function that returns, for each model, its project or repository and its
 replicas, such as what `GatewayHttpClient.fetchCatalog(host)` reads from a
-gateway. The client then chooses each request's replica among the hosts of
-the model's entry, for every credential, and never asks the gateway to
+gateway. A request that no replica is remembered for then takes one of the
+hosts of the model's entry, the first that verifies of them in a random
+order, and the
+client never asks the gateway to
 select one.
 
 A request has to name its model, so the calls of the OpenAI SDK that name
@@ -156,10 +162,12 @@ it: a model that it lists is verified like any other when a request names
 it. A JSON body that names `model`, `user_cache_secret` or
 `cache_salt` twice, or in another case, such as `Model`, is refused too,
 since a server could read another member than the client did.
-`userCacheSecret` scopes the prompt cache as it does for the other clients,
-but on the chat, completions and responses requests the secret never leaves
-the device: the client replaces it in the body with a salt that it derives
-from it.
+`userCacheSecret` scopes the prompt cache as it does for the router client:
+on the chat, completions and responses requests the body carries two values
+that are derived from it, and the secret itself never leaves the device. The
+client also sends the gateway cache hints, keyed tokens of the start of the
+prompt under a key that is derived from the same secret, by which the
+gateway keeps a conversation on one replica without reading it.
 `GatewayHttpClient` is the HTTP client itself, and describes all of this.
 
 ## Without the OpenAI SDK

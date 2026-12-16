@@ -68,7 +68,7 @@ public class TestGateway(
     public class Selection(public val request: RecordedRequest) {
         public val model: String? get() = request.getHeader("X-Tinfoil-Model")
         public val authorization: String? get() = request.getHeader("Authorization")
-        public val cachePrefix: String? get() = request.getHeader("X-Tinfoil-Cache-Prefix")
+        public val cacheHints: String? get() = request.getHeader("X-Tinfoil-Cache-Hints")
         public val nonce: String? get() = request.requestUrl!!.queryParameter("nonce")
 
         /** The replicas that the request leaves out. */

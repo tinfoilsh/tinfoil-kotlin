@@ -2,26 +2,28 @@ package sh.tinfoil.internal.gateway
 
 import sh.tinfoil.internal.transport.JsonObjectText
 import sh.tinfoil.internal.transport.Span
-import java.io.ByteArrayOutputStream
+import sh.tinfoil.internal.transport.UserCacheSecret
 import java.util.TreeMap
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 
 /**
- * What a request's cache prefix is the keyed hash of.
+ * The cache hints of a request: what tells a gateway which requests share a
+ * prompt prefix, without telling it what they say.
  *
- * A prefix covers what Tinfoil's inference router keys a request on, under
- * the router's bounds, so that the gateway keeps on one replica the requests
- * that a router keeps on one: the `prompt_cache_key`, and the tools, the
- * system message and the first user message within one window of
- * [WINDOW_BYTES] between the three. As with the router, only a request with
- * a `prompt_cache_key`, or with a prompt of at least [MIN_PROMPT_BYTES], has
- * one.
+ * The hints are a token for the cache partition, one for the body's
+ * `prompt_cache_key`, one each for the tools, for the system message and for
+ * the first user message, within [FIELD_BYTES] of each, one for the whole
+ * first user message, and the size of the body. A token is a keyed hash
+ * under a key that is derived from the request's root secret alone, so the
+ * gateway can compare the tokens of that secret and nothing more. A token is
+ * left out when the body has nothing for it.
  *
  * The values are read where they lie, in a text that the strict scanner has
  * accepted as one JSON object, and nesting is followed with a stack of its
- * own rather than the thread's. Nothing of a value is copied but its names
- * and what the window takes, so a long prompt costs a scan and no memory.
+ * own rather than the thread's.
  */
-internal class CachePrefix private constructor(private val text: ByteArray) {
+internal class CacheHints private constructor(private val text: ByteArray) {
     /** What is still to be flattened of a value. */
     private sealed interface Pending
 
@@ -38,21 +40,22 @@ internal class CachePrefix private constructor(private val text: ByteArray) {
     private class Elements(var at: Int, val outer: Elements?) : Pending
 
     /**
-     * Flattens the value at [span] into [window], as far as it has room: an
-     * array's elements in order, and an object's members in the ascending
-     * byte order of their names, each name before its value, where the last
-     * of the members that share a name is the one that counts. Of an
-     * object, only the [MAX_FRAMES] members with the least names are read:
-     * no more are ever written.
+     * The value at [span] flattened into frames of at most [budget] bytes
+     * together: an array's elements in order, and an object's members in
+     * the ascending byte order of their names, each name before its value,
+     * where the last of the members that share a name is the one that
+     * counts. A value that is missing flattens into nothing.
      */
-    private fun flatten(span: Span?, window: Window) {
+    private fun flattened(span: Span?, budget: Int): ByteArray = Frames(budget).also { flatten(span, it) }.bytes()
+
+    private fun flatten(span: Span?, frames: Frames) {
         val pending = ArrayDeque<Pending>()
         if (span != null) {
             pending.addLast(Value(span))
         }
-        while (window.room > 0) {
+        while (frames.room > 0) {
             when (val next = pending.removeLastOrNull() ?: return) {
-                is Name -> window.frame(next.bytes, 0, next.bytes.size)
+                is Name -> frames.frame(next.bytes, 0, next.bytes.size)
                 is Elements -> {
                     val at = next.at
                     when (text[at]) {
@@ -76,18 +79,15 @@ internal class CachePrefix private constructor(private val text: ByteArray) {
                 }
                 is Value -> when (text[next.span.start]) {
                     QUOTE -> {
-                        val start = window.open()
-                        decoded(next.span) { window.put(it) }
-                        window.close(start)
+                        val start = frames.open()
+                        decoded(next.span) { frames.put(it) }
+                        frames.close(start)
                     }
                     OPEN_BRACE -> {
                         val members = TreeMap<ByteArray, Span>(BYTE_ORDER)
                         JsonObjectText.members(text, next.span.start, next.span.end) { nameStart, nameEnd, valueStart, valueEnd ->
                             val name = JsonObjectText.string(text, nameStart, nameEnd).orEmpty().toByteArray(Charsets.UTF_8)
                             members[name] = Span(valueStart, valueEnd)
-                            if (members.size > MAX_FRAMES) {
-                                members.pollLastEntry()
-                            }
                         }
                         for ((name, value) in members.descendingMap()) {
                             pending.addLast(Value(value))
@@ -97,124 +97,11 @@ internal class CachePrefix private constructor(private val text: ByteArray) {
                     OPEN_BRACKET -> pending.addLast(Elements(skipWhitespace(next.span.start + 1), null))
                     NULL_START -> Unit
                     // A number or a boolean, as the text spells it.
-                    else -> window.frame(text, next.span.start, next.span.end - next.span.start)
+                    else -> frames.frame(text, next.span.start, next.span.end - next.span.start)
                 }
             }
         }
     }
-
-    /**
-     * A container whose size is being summed: the sizes of an object's
-     * members by their names, where a later member takes the place of an
-     * earlier one of its name, or the sum of an array's elements.
-     */
-    private class Measured(val members: HashMap<String, Int>?) {
-        var sum = 0
-
-        /** The name of the member whose value comes next, once it is read. */
-        var name: String? = null
-    }
-
-    /**
-     * The size of the value at [span]: the number of bytes, in UTF-8, of
-     * the strings in it at any depth, where the last of the members of an
-     * object that share a name is the one that counts. Names, numbers,
-     * booleans and null count nothing. The text is read once, whatever its
-     * nesting.
-     */
-    private fun size(span: Span?): Int {
-        if (span == null) {
-            return 0
-        }
-        val open = ArrayList<Measured>()
-        var total = 0
-        var at = span.start
-        while (at < span.end) {
-            // The size of a value that ends here, or -1 if none does.
-            var ended = -1
-            when (text[at]) {
-                QUOTE -> {
-                    val end = stringEnd(at)
-                    val container = open.lastOrNull()
-                    if (container?.members != null && container.name == null) {
-                        container.name = JsonObjectText.string(text, at, end).orEmpty()
-                    } else {
-                        ended = 0
-                        decoded(Span(at, end)) {
-                            ended++
-                            true
-                        }
-                    }
-                    at = end
-                }
-                OPEN_BRACE -> {
-                    open += Measured(HashMap())
-                    at++
-                }
-                OPEN_BRACKET -> {
-                    open += Measured(null)
-                    at++
-                }
-                CLOSE_BRACE, CLOSE_BRACKET -> {
-                    val closed = open.removeAt(open.lastIndex)
-                    ended = closed.members?.values?.sum() ?: closed.sum
-                    at++
-                }
-                COMMA, COLON, SPACE, TAB, LINE_FEED, CARRIAGE_RETURN -> at++
-                // A number, a boolean or null.
-                else -> {
-                    while (at < span.end && !endsToken(text[at])) {
-                        at++
-                    }
-                    ended = 0
-                }
-            }
-            if (ended >= 0) {
-                val container = open.lastOrNull()
-                val members = container?.members
-                when {
-                    container == null -> total = ended
-                    members == null -> container.sum += ended
-                    else -> {
-                        members[container.name.orEmpty()] = ended
-                        container.name = null
-                    }
-                }
-            }
-        }
-        return total
-    }
-
-    /**
-     * The size of the `content` of each element of the list of messages at
-     * [span] that is an object, summed until it reaches [enough], or the
-     * size of the value itself if it is not an array.
-     */
-    private fun contentSize(span: Span?, enough: Int): Int {
-        if (span == null || !isArray(span)) {
-            return size(span)
-        }
-        var total = 0
-        elements(span) { element ->
-            total += size(message(element)?.content)
-            total < enough
-        }
-        return total
-    }
-
-    /** The index after the string that starts at [start]. */
-    private fun stringEnd(start: Int): Int {
-        var at = start + 1
-        while (text[at] != QUOTE) {
-            // What follows a backslash is not the string's end.
-            at += if (text[at] == BACKSLASH) 2 else 1
-        }
-        return at + 1
-    }
-
-    private fun endsToken(byte: Byte): Boolean =
-        byte == COMMA || byte == CLOSE_BRACE || byte == CLOSE_BRACKET || byte == SPACE || byte == TAB ||
-            byte == LINE_FEED || byte == CARRIAGE_RETURN
 
     /** The role of a message, if it is a string, and its content, if it has one that is not null. */
     private class Message(val role: String?, val content: Span?)
@@ -352,31 +239,28 @@ internal class CachePrefix private constructor(private val text: ByteArray) {
     }
 
     /**
-     * The window that the tools, the system message and the first user
-     * message are flattened into, one after the other. Each scalar and each
-     * name is a frame: its length in [LENGTH_BYTES] bytes, the most
-     * significant first, and then its bytes. A frame is written only while
-     * the window has room for more than its length, and is cut to the room
-     * that is left; its length is that of the bytes that are kept, so what
-     * lies past the window changes nothing.
+     * The frames that one value is flattened into, within a budget of bytes.
+     * Each scalar and each name is a frame: its length in [LENGTH_BYTES]
+     * bytes, the most significant first, and then its bytes. A frame is
+     * written only while the budget has room for more than its length, and
+     * is cut to the room that is left; its length is that of the bytes that
+     * are kept, so what lies past the budget changes nothing.
      */
-    private class Window {
-        private val bytes = ByteArray(WINDOW_BYTES)
-
-        /** How many bytes of the window are written. */
-        var size = 0
-            private set
+    private class Frames(private val budget: Int) {
+        private var bytes = ByteArray(minOf(budget, INITIAL_BYTES))
+        private var size = 0
 
         /** How many bytes the next frame may carry. A frame is written only while it is positive. */
-        val room: Int get() = WINDOW_BYTES - size - LENGTH_BYTES
+        val room: Int get() = budget - size - LENGTH_BYTES
 
-        /** The bytes that were written from [from] on. */
-        fun since(from: Int): ByteArray = bytes.copyOfRange(from, size)
+        /** The frames that were written. */
+        fun bytes(): ByteArray = bytes.copyOf(size)
 
         /** Writes a frame of [length] bytes of [source] from [offset], cut to the [room]. */
         fun frame(source: ByteArray, offset: Int, length: Int) {
             val start = open()
-            val kept = minOf(length, WINDOW_BYTES - size)
+            val kept = minOf(length, budget - size)
+            reserve(kept)
             System.arraycopy(source, offset, bytes, size, kept)
             size += kept
             close(start)
@@ -384,99 +268,106 @@ internal class CachePrefix private constructor(private val text: ByteArray) {
 
         /** Starts a frame, whose bytes are then [put], and returns where it starts. */
         fun open(): Int {
+            reserve(LENGTH_BYTES)
             val start = size
             size += LENGTH_BYTES
             return start
         }
 
-        /** Adds [byte] to the frame that is open, and answers whether the window takes another. */
+        /** Adds [byte] to the frame that is open, and answers whether the budget takes another. */
         fun put(byte: Byte): Boolean {
-            if (size == WINDOW_BYTES) {
+            if (size == budget) {
                 return false
             }
+            reserve(1)
             bytes[size++] = byte
-            return size < WINDOW_BYTES
+            return size < budget
         }
 
         /** Ends the frame that starts at [start]: its length is that of the bytes that it kept. */
         fun close(start: Int) {
-            writeLength(bytes, start, size - start - LENGTH_BYTES)
+            for (i in 0 until LENGTH_BYTES) {
+                bytes[start + i] = ((size - start - LENGTH_BYTES) ushr (Byte.SIZE_BITS * (LENGTH_BYTES - 1 - i))).toByte()
+            }
+        }
+
+        private fun reserve(more: Int) {
+            if (size + more > bytes.size) {
+                bytes = bytes.copyOf(maxOf(2 * bytes.size, size + more))
+            }
         }
     }
 
     /**
-     * The bytes that the prefix of a request to [path] is the keyed hash
-     * of, or null for a request that has no prefix. Each argument is the
-     * value of that member of the body, or null if the body has none.
+     * The hints of a request to [path] whose root secret is [root]. Each
+     * other argument is the value of that member of the body, or null if
+     * the body has none.
      */
-    private fun input(path: String, key: Span?, tools: Span?, messages: Span?, instructions: Span?, input: Span?, prompt: Span?): ByteArray? {
-        val cacheKey = key?.let { JsonObjectText.string(text, it.start, it.end) }.orEmpty().toByteArray(Charsets.UTF_8)
-        val givenTools = present(tools)
+    private fun of(path: String, root: String, key: Span?, tools: Span?, messages: Span?, instructions: Span?, input: Span?, prompt: Span?): String {
         var system: Span? = null
         var user: Span? = null
-        // The prompt, for its size: a value whose strings all count, and a
-        // list of messages, whose contents count.
-        var whole: Span? = null
-        var list: Span? = null
         when {
-            path.endsWith(CHAT_COMPLETIONS) -> {
-                list = present(messages)
-                if (list != null && isArray(list)) {
-                    system = firstContent(list, SYSTEM_ROLES)
-                    user = firstContent(list, USER_ROLES)
-                }
+            path.endsWith(CHAT_COMPLETIONS) -> present(messages)?.takeIf(::isArray)?.let { list ->
+                system = firstContent(list, SYSTEM_ROLES)
+                user = firstContent(list, USER_ROLES)
             }
-            path.endsWith(COMPLETIONS) -> {
-                user = present(prompt)
-                whole = user
-            }
+            path.endsWith(COMPLETIONS) -> user = present(prompt)
             path.endsWith(RESPONSES) -> {
                 system = present(instructions)
-                whole = system
-                list = present(input)
-                user = when {
-                    list == null -> null
-                    isArray(list) -> firstContent(list, USER_ROLES)
-                    text[list.start] == QUOTE -> list
-                    else -> null
+                val given = present(input)
+                if (given != null && isArray(given)) {
+                    user = firstContent(given, USER_ROLES)
+                    system = system ?: firstContent(given, SYSTEM_ROLES)
+                } else if (given != null && text[given.start] == QUOTE) {
+                    user = given
                 }
             }
         }
-        if (cacheKey.isEmpty()) {
-            if (givenTools == null && system == null && user == null) {
-                return null
-            }
-            var promptSize = size(givenTools) + size(whole)
-            if (promptSize < MIN_PROMPT_BYTES) {
-                promptSize += contentSize(list, MIN_PROMPT_BYTES - promptSize)
-            }
-            if (promptSize < MIN_PROMPT_BYTES) {
-                return null
+        val mac = Mac.getInstance(HMAC).apply { init(SecretKeySpec(UserCacheSecret.derive(root, KEY_DOMAIN), HMAC)) }
+        // The partition's token covers nothing: it is one value for each root secret.
+        val hints = StringBuilder(VERSION).append(member(mac, 'p', ByteArray(0)))
+        val fields = listOf(
+            'k' to key?.let { JsonObjectText.string(text, it.start, it.end) }.orEmpty().toByteArray(Charsets.UTF_8),
+            't' to flattened(present(tools), FIELD_BYTES),
+            's' to flattened(system, FIELD_BYTES),
+            'u' to flattened(user, FIELD_BYTES),
+            'c' to flattened(user, Int.MAX_VALUE),
+        )
+        for ((name, covered) in fields) {
+            if (covered.isNotEmpty()) {
+                hints.append(member(mac, name, covered))
             }
         }
-        val window = Window()
-        val out = ByteArrayOutputStream()
-        writeFramed(out, cacheKey)
-        for (field in arrayOf(givenTools, system, user)) {
-            val from = window.size
-            flatten(field, window)
-            writeFramed(out, window.since(from))
-        }
-        return out.toByteArray()
+        return hints.append(SIZE_MEMBER).append(text.size).toString()
+    }
+
+    /**
+     * The member [name] with its token: the first [TOKEN_BYTES] bytes, in
+     * lowercase hex, of the hash, under [mac]'s key, of the name, a zero
+     * byte and what the token [covers].
+     */
+    private fun member(mac: Mac, name: Char, covers: ByteArray): String {
+        mac.update(byteArrayOf(name.code.toByte(), 0))
+        return "; $name=" + mac.doFinal(covers).copyOf(TOKEN_BYTES).joinToString("") { "%02x".format(it) }
     }
 
     internal companion object {
-        /** How many bytes the tools, the system message and the first user message are covered for, between the three. */
-        const val WINDOW_BYTES: Int = 1024
+        /** How many bytes of the tools, of the system message and of the first user message a token covers, each for itself. */
+        const val FIELD_BYTES: Int = 1024
 
-        /** The least size of a prompt that has a prefix without a `prompt_cache_key`. */
-        const val MIN_PROMPT_BYTES: Int = 4096
+        /** What leads the size of the body, the last member of the hints. */
+        const val SIZE_MEMBER: String = "; n="
+
+        private const val VERSION = "v=1"
+        private const val KEY_DOMAIN = "tinfoil/client-cache-hints/v1"
+        private const val HMAC = "HmacSHA256"
+        private const val TOKEN_BYTES = 16
 
         /** How many bytes a length is written in. */
         private const val LENGTH_BYTES = 4
 
-        /** More frames than a window takes, since each has its length: no more members of one object are ever written. */
-        private const val MAX_FRAMES = WINDOW_BYTES / LENGTH_BYTES
+        /** How many bytes the frames of a value have room for at first. */
+        private const val INITIAL_BYTES = 256
 
         private const val CHAT_COMPLETIONS = "/chat/completions"
         private const val COMPLETIONS = "/completions"
@@ -495,12 +386,10 @@ internal class CachePrefix private constructor(private val text: ByteArray) {
         private const val BACKSLASH = '\\'.code.toByte()
         private const val LOWER_U = 'u'.code.toByte()
         private const val OPEN_BRACE = '{'.code.toByte()
-        private const val CLOSE_BRACE = '}'.code.toByte()
         private const val OPEN_BRACKET = '['.code.toByte()
         private const val CLOSE_BRACKET = ']'.code.toByte()
         private const val NULL_START = 'n'.code.toByte()
         private const val COMMA = ','.code.toByte()
-        private const val COLON = ':'.code.toByte()
         private const val SPACE = ' '.code.toByte()
         private const val TAB = '\t'.code.toByte()
         private const val LINE_FEED = '\n'.code.toByte()
@@ -518,42 +407,27 @@ internal class CachePrefix private constructor(private val text: ByteArray) {
         }
 
         /**
-         * The bytes that the cache prefix of a request to [path] is the
-         * keyed hash of, or null for a request that has none: one without a
-         * `prompt_cache_key` whose prompt is shorter than
-         * [MIN_PROMPT_BYTES], or that has none of the tools, a system
-         * message and a first user message.
+         * The value of the cache hints of a request to [path] whose root
+         * secret is [root]: `v=1`, the tokens, and the size of [text] in
+         * bytes.
          *
-         * [text] is the request's body, one JSON object that the strict
-         * scanner accepted, and each [Span] is the value of that top-level
-         * member of it, or null if it has none. Which members are the
-         * system message, the user message and the prompt depends on the
-         * endpoint that [path], the path as the server reads it, ends with.
+         * [text] is the request's body as its caller gave it, one JSON
+         * object that the strict scanner accepted, and each [Span] is the
+         * value of that top-level member of it, or null if it has none.
+         * Which members are the system message and the first user message
+         * depends on the endpoint that [path], the path as the server reads
+         * it, ends with.
          */
-        fun input(
+        fun of(
             text: ByteArray,
             path: String,
+            root: String,
             promptCacheKey: Span?,
             tools: Span?,
             messages: Span?,
             instructions: Span?,
             input: Span?,
             prompt: Span?,
-        ): ByteArray? = CachePrefix(text).input(path, promptCacheKey, tools, messages, instructions, input, prompt)
-
-        /** Writes [content] behind its length. */
-        private fun writeFramed(out: ByteArrayOutputStream, content: ByteArray) {
-            val length = ByteArray(LENGTH_BYTES)
-            writeLength(length, 0, content.size)
-            out.write(length)
-            out.write(content)
-        }
-
-        /** Writes [length] at [at], the most significant byte first. */
-        private fun writeLength(into: ByteArray, at: Int, length: Int) {
-            for (i in 0 until LENGTH_BYTES) {
-                into[at + i] = (length ushr (Byte.SIZE_BITS * (LENGTH_BYTES - 1 - i))).toByte()
-            }
-        }
+        ): String = CacheHints(text).of(path, root, promptCacheKey, tools, messages, instructions, input, prompt)
     }
 }

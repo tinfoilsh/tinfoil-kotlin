@@ -18,7 +18,6 @@ import sh.tinfoil.internal.SdkIdentity
 import sh.tinfoil.internal.transport.HttpSettings
 import sh.tinfoil.testing.TestAuthority
 import sh.tinfoil.testing.httpsServer
-import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -30,7 +29,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
-/** Asking a gateway to select a replica: what it is asked, how its answer is read, and which replicas are kept for a caller. */
+/** Asking a gateway to select a replica: what it is asked, how its answer is read, and what a request is remembered by. */
 class ReplicaSelectionTest {
     private val authority = TestAuthority()
     private val server = httpsServer(authority.issue())
@@ -49,12 +48,11 @@ class ReplicaSelectionTest {
     private fun answer(label: String = LABEL): MockResponse = MockResponse().setBody("document").setHeader("X-Tinfoil-Seal", label)
 
     private fun select(
-        caller: Caller = Caller("m", "Bearer key"),
-        prefix: String = "prefix",
+        caller: Caller = Caller("m", "Bearer key", HINTS),
         exclude: List<String> = emptyList(),
         mount: String = "/",
         nonce: ByteArray = this.nonce,
-    ): SelectedReplica = runBlocking { ReplicaSelection.fetch(fetcher, gateway(mount), caller, prefix, nonce, exclude) }
+    ): SelectedReplica = runBlocking { ReplicaSelection.fetch(fetcher, gateway(mount), caller, nonce, exclude) }
 
     @Test
     fun theGatewayIsAskedUnderItsUrlWithWhatItRoutesARequestBy() {
@@ -67,20 +65,20 @@ class ReplicaSelectionTest {
         assertEquals("/mount/replica-attestation?nonce=$hex&exclude=a,b.example%3A8443", asked.path)
         assertEquals("m", asked.getHeader("X-Tinfoil-Model"))
         assertEquals("Bearer key", asked.getHeader("Authorization"))
-        assertEquals("prefix", asked.getHeader("X-Tinfoil-Cache-Prefix"))
+        assertEquals(HINTS, asked.getHeader("X-Tinfoil-Cache-Hints"))
         assertEquals(SdkIdentity.NAME, asked.getHeader("Tinfoil-SDK"))
         assertEquals(SdkIdentity.VERSION, asked.getHeader("Tinfoil-SDK-Version"))
         assertEquals(LABEL, selected.label)
         assertEquals(CatalogEntry("", listOf(LABEL), "tinfoil-inference/m"), selected.entry)
         assertEquals("document", selected.document.decodeToString())
 
-        // No credential is made up for a caller without one, and no prefix.
+        // No credential is made up for a request without one, and no hints.
         server.enqueue(answer())
-        select(Caller("m", ""), prefix = "")
+        select(Caller("m"))
         val bare = server.takeRequest()
         assertEquals("/replica-attestation?nonce=$hex", bare.path)
         assertNull(bare.getHeader("Authorization"))
-        assertNull(bare.getHeader("X-Tinfoil-Cache-Prefix"))
+        assertNull(bare.getHeader("X-Tinfoil-Cache-Hints"))
     }
 
     @Test
@@ -197,103 +195,33 @@ class ReplicaSelectionTest {
         assertEquals(asked, server.requestCount)
     }
 
-    private fun replica(number: Int) = ReplicaKey("r$number.example", "tinfoilsh/m", "m")
-
     @Test
-    fun aCallerIsKeptUnderADigestOfItsModelAndItsCredential() {
-        val caller = Caller("m", "Bearer a-secret-key")
-        // The SHA-256 of the model, behind its length, and the header.
-        val digested = byteArrayOf(0, 0, 0, 1) + "m".toByteArray() + "Bearer a-secret-key".toByteArray()
-        assertEquals(MessageDigest.getInstance("SHA-256").digest(digested).joinToString("") { "%02x".format(it) }, caller.key)
-        assertEquals(caller.key, Caller("m", "Bearer a-secret-key").key)
+    fun aRequestIsRememberedByItsModelAndItsHintsWithoutTheSizeOfItsBody() {
+        val caller = Caller("m", "Bearer a-secret-key", "v=1; p=aa; u=bb; c=cc; n=120")
+        assertEquals(MemoryKey("m", "v=1; p=aa; u=bb; c=cc"), caller.key)
+        // A later turn of the conversation, under any credential, has the same key.
+        assertEquals(caller.key, Caller("m", "Bearer another-key", "v=1; p=aa; u=bb; c=cc; n=4096").key)
+        assertEquals(caller.key, Caller("m", "", "v=1; p=aa; u=bb; c=cc; n=7").key)
         val others = listOf(
-            Caller("m", "Bearer another-key"),
-            Caller("n", "Bearer a-secret-key"),
-            Caller("m", ""),
-            Caller("", "mBearer a-secret-key"),
-            Caller("mBearer", " a-secret-key"),
+            Caller("n", "Bearer a-secret-key", "v=1; p=aa; u=bb; c=cc; n=120"),
+            Caller("m", "Bearer a-secret-key", "v=1; p=aa; u=bb; c=dd; n=120"),
+            Caller("m", "Bearer a-secret-key", "v=1; p=ab; u=bb; c=cc; n=120"),
+            Caller("m", "Bearer a-secret-key"),
         )
-        assertEquals(others.size + 1, (others.map { it.key } + caller.key).toSet().size, "each caller has a key of its own")
-        assertFalse(caller.toString().contains("a-secret-key"))
-    }
-
-    @Test
-    fun noCredentialIsKeptWithACallersReplicas() {
-        val replicas = CallerReplicas()
-        val caller = Caller("m", "Bearer a-secret-key")
-        replicas.learn(caller, replica(0))
-        // Another request of the caller finds them, under the same key.
-        assertEquals(listOf(replica(0)), replicas.of(Caller("m", "Bearer a-secret-key")))
-
-        // What the table holds is the callers' keys, and nothing of a header.
-        val known = CallerReplicas::class.java.getDeclaredField("known").apply { isAccessible = true }.get(replicas) as Map<*, *>
-        assertEquals(setOf<Any?>(caller.key), known.keys)
-        assertFalse(known.toString().contains("a-secret-key"))
-    }
-
-    @Test
-    fun aCallersReplicasAreKeptInTheOrderInWhichTheyWereLearntUpToALimit() {
-        val replicas = CallerReplicas()
-        val caller = Caller("m", "")
-        assertEquals(emptyList(), replicas.of(caller))
-        for (number in 0..CallerReplicas.MAX_REPLICAS) {
-            replicas.learn(caller, replica(number))
-        }
-        // One that is known already changes nothing.
-        replicas.learn(caller, replica(1))
-        assertEquals((1..CallerReplicas.MAX_REPLICAS).map(::replica), replicas.of(caller), "a full list gives up its oldest replica")
-        assertEquals(emptyList(), replicas.of(Caller("m", "Bearer key")), "each credential has replicas of its own")
-
-        replicas.forget(caller, replica(1))
-        replicas.forget(caller, replica(0))
-        assertEquals((2..CallerReplicas.MAX_REPLICAS).map(::replica), replicas.of(caller))
-    }
-
-    @Test
-    fun aReplicaThatIsGivenUpIsForgottenForEveryCaller() {
-        val replicas = CallerReplicas()
-        val first = Caller("m", "Bearer one")
-        val second = Caller("m", "Bearer two")
-        val third = Caller("n", "Bearer one")
-        replicas.learn(first, replica(0))
-        replicas.learn(first, replica(1))
-        replicas.learn(second, replica(1))
-        replicas.learn(second, replica(2))
-        replicas.learn(third, replica(1))
-
-        replicas.forget(replica(1))
-
-        assertEquals(listOf(replica(0)), replicas.of(first))
-        assertEquals(listOf(replica(2)), replicas.of(second))
-        assertEquals(emptyList(), replicas.of(third))
-        // The caller that is left without a replica takes no place: with
-        // as many others as fill the table, the first is still kept.
-        (3..CallerReplicas.MAX_CALLERS).forEach { replicas.learn(Caller("m", "Bearer key-$it"), replica(0)) }
-        assertEquals(listOf(replica(0)), replicas.of(first))
-    }
-
-    @Test
-    fun noMoreCallersAreKeptThanTheLimitAndANewOneTakesThePlaceOfTheOneKeptLongest() {
-        val replicas = CallerReplicas()
-        val first = Caller("m", "")
-        replicas.learn(first, replica(0))
-        // A caller without a replica left takes no place.
-        val gone = Caller("gone", "")
-        replicas.learn(gone, replica(0))
-        replicas.forget(gone, replica(0))
-        val others = (1 until CallerReplicas.MAX_CALLERS).map { Caller("m", "Bearer key-$it") }
-        others.forEach { replicas.learn(it, replica(0)) }
-        assertEquals(listOf(replica(0)), replicas.of(first))
-
-        replicas.learn(Caller("m", "Bearer one-more"), replica(0))
-
-        assertEquals(emptyList(), replicas.of(first), "the caller that was kept longest is given up")
-        assertTrue(others.all { replicas.of(it) == listOf(replica(0)) }, "and no other")
-        assertEquals(listOf(replica(0)), replicas.of(Caller("m", "Bearer one-more")))
+        assertEquals(others.size + 1, (others.map { it.key } + caller.key).toSet().size, "each has a key of its own")
+        // A request without hints is remembered by its model alone, and
+        // hints are cut before their last member alone.
+        assertEquals(MemoryKey("m", ""), Caller("m", "Bearer a-secret-key").key)
+        assertEquals(MemoryKey("m", "v=1; n=1; p=aa"), Caller("m", "", "v=1; n=1; p=aa; n=2").key)
+        assertEquals(MemoryKey("m", "the-callers-own"), Caller("m", "", "the-callers-own").key)
+        assertFalse((caller.toString() + caller.key).contains("a-secret-key"))
     }
 
     private companion object {
         /** A label says nothing of where a replica runs. */
         const val LABEL = "0123456789abcdef0123456789abcdef"
+
+        /** Cache hints as a request carries them. */
+        const val HINTS = "v=1; p=00112233445566778899aabbccddeeff; n=42"
     }
 }

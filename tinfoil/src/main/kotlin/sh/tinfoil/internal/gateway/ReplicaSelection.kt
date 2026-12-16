@@ -17,37 +17,30 @@ import sh.tinfoil.internal.RouterDiscovery
 import sh.tinfoil.internal.transport.HttpSettings
 import sh.tinfoil.internal.transport.Urls
 import sh.tinfoil.internal.verification.DocumentFetcher
-import java.nio.ByteBuffer
-import java.security.MessageDigest
 
 /**
- * Who a gateway selects replicas for: the requests for one model under one
- * `Authorization` header, since a gateway may serve two credentials from
- * different replicas. It holds a credential, so it is not a data class, has
- * no text form of its own, and lasts no longer than its request: what a
- * client keeps for a caller, it keeps under the caller's [key].
+ * What a gateway selects a replica by: a request's model, its
+ * `Authorization` header and its cache hints. It holds a credential, so it
+ * is not a data class, has no text form of its own, and lasts no longer than
+ * its request: what a client remembers of it, it remembers under its [key].
  */
 internal class Caller(
     val model: String,
     /** The request's `Authorization` header, or the empty string for a request without one. */
-    val authorization: String,
+    val authorization: String = "",
+    /** The request's cache hints, or the empty string for a request without them. */
+    val hints: String = "",
 ) {
     /**
-     * What stands for the caller once its request is over: the SHA-256 of
-     * the model and the header, in lowercase hex. The model goes behind its
-     * length, so that two callers never have one key.
+     * What a client remembers the request's replica by: its model, and its
+     * hints up to their last member, the size of its body, which grows with
+     * a conversation. The credential is no part of it.
      */
-    val key: String = MessageDigest.getInstance(KEY_DIGEST).run {
-        val name = model.toByteArray(Charsets.UTF_8)
-        update(ByteBuffer.allocate(Int.SIZE_BYTES).putInt(name.size).array())
-        update(name)
-        digest(authorization.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
-    }
-
-    private companion object {
-        const val KEY_DIGEST = "SHA-256"
-    }
+    val key: MemoryKey = MemoryKey(model, hints.substringBeforeLast(CacheHints.SIZE_MEMBER))
 }
+
+/** A model, and cache hints without the size of a body; the model alone for a request without hints. */
+internal data class MemoryKey(val model: String, val hints: String)
 
 /** What a gateway answered a request to select a replica. None of it is trusted. */
 internal class SelectedReplica(
@@ -89,7 +82,8 @@ internal class RefusedSelection(
 }
 
 /**
- * Asks a gateway to select a replica for a caller that knows none.
+ * Asks a gateway to select a replica for a request that the client
+ * remembers none for.
  *
  * The gateway selects as it routes a request, and answers with the
  * replica's attestation document for the nonce that it was sent, with the
@@ -125,11 +119,11 @@ internal object ReplicaSelection {
 
     /**
      * The replica that the gateway at [base], which ends with `/`, selects
-     * for [caller]'s request with the cache [prefix], other than those
-     * labelled in [exclude], with its attestation document for [nonce].
+     * for [caller]'s request, other than those labelled in [exclude], with
+     * its attestation document for [nonce].
      *
      * The request carries the model, the caller's `Authorization` header
-     * and the prefix, each when there is one, since the gateway selects
+     * and its cache hints, each when there is one, since the gateway selects
      * among the replicas that serve the credential's owner. It is sent to
      * the gateway alone: a redirect is not followed. [fetcher] is one that
      * [ReplicaSelection.fetcher] made.
@@ -147,7 +141,6 @@ internal object ReplicaSelection {
         fetcher: DocumentFetcher,
         base: HttpUrl,
         caller: Caller,
-        prefix: String,
         nonce: ByteArray,
         exclude: List<String>,
     ): SelectedReplica {
@@ -157,8 +150,8 @@ internal object ReplicaSelection {
         if (caller.authorization.isNotEmpty()) {
             asking.addUnsafeNonAscii("Authorization", caller.authorization)
         }
-        if (prefix.isNotEmpty()) {
-            asking.addUnsafeNonAscii(GatewayRequest.CACHE_PREFIX_HEADER, prefix)
+        if (caller.hints.isNotEmpty()) {
+            asking.addUnsafeNonAscii(GatewayRequest.CACHE_HINTS_HEADER, caller.hints)
         }
         val url = RouterDiscovery.url(base, nonce, exclude, PATH)
         val answer = fetcher.fetchWithHeaders(url, requestHeaders = asking.build())
@@ -188,77 +181,5 @@ internal object ReplicaSelection {
             project = answer.headers.values(PROJECT_HEADER).firstOrNull().orEmpty(),
         )
         return SelectedReplica(label, entry, answer.body)
-    }
-}
-
-/**
- * The replicas that a gateway named for each caller and that verified, each
- * caller's in the order in which they were learnt. A caller is kept by its
- * [key][Caller.key] alone, so no credential is kept here.
- *
- * No more than [MAX_CALLERS] callers are kept, and no more than
- * [MAX_REPLICAS] replicas of each: a new caller takes the place of the one
- * that has been kept longest, and a new replica that of its caller's
- * oldest. It is safe to use from several threads.
- */
-internal class CallerReplicas {
-    // Guarded by this. By the callers' keys; each list is replaced, never changed.
-    private val known = LinkedHashMap<String, List<ReplicaKey>>()
-
-    /** The replicas that are known for [caller], the oldest first. */
-    @Synchronized
-    fun of(caller: Caller): List<ReplicaKey> = known[caller.key].orEmpty()
-
-    /** Adds [replica] to the replicas that are known for [caller]. */
-    @Synchronized
-    fun learn(caller: Caller, replica: ReplicaKey) {
-        val replicas = known[caller.key]
-        if (replicas == null) {
-            if (known.size >= MAX_CALLERS) {
-                known.remove(known.keys.first())
-            }
-            known[caller.key] = listOf(replica)
-        } else if (replica !in replicas) {
-            known[caller.key] = (replicas + replica).takeLast(MAX_REPLICAS)
-        }
-    }
-
-    /** Drops [replica] from the replicas that are known for [caller]. */
-    @Synchronized
-    fun forget(caller: Caller, replica: ReplicaKey) {
-        val rest = known[caller.key].orEmpty() - replica
-        if (rest.isEmpty()) {
-            known.remove(caller.key)
-        } else {
-            known[caller.key] = rest
-        }
-    }
-
-    /**
-     * Drops [replica] from the replicas that are known for every caller. A
-     * caller that is left without a replica takes no place.
-     */
-    @Synchronized
-    fun forget(replica: ReplicaKey) {
-        val callers = known.entries.iterator()
-        while (callers.hasNext()) {
-            val caller = callers.next()
-            if (replica in caller.value) {
-                val rest = caller.value - replica
-                if (rest.isEmpty()) {
-                    callers.remove()
-                } else {
-                    caller.setValue(rest)
-                }
-            }
-        }
-    }
-
-    internal companion object {
-        /** How many callers' replicas a client keeps. */
-        const val MAX_CALLERS: Int = 1024
-
-        /** How many replicas of one caller a client keeps. */
-        const val MAX_REPLICAS: Int = 64
     }
 }
