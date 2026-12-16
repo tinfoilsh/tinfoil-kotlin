@@ -158,7 +158,10 @@ public class GatewayHttpClient private constructor(
      *
      * The request must be on [baseUrl]'s origin, without credentials in its
      * URL and without a `Host` header, an `Ehbp-` header or
-     * `X-Tinfoil-Enclave-Url`. Redirects are not followed.
+     * `X-Tinfoil-Enclave-Url`. Redirects are not followed. Every request
+     * that the client sends to the gateway carries the SDK's name and its
+     * version, in `Tinfoil-SDK` and `Tinfoil-SDK-Version`, in place of what
+     * the caller wrote for either.
      *
      * **The model.** A request names its model in one of three ways: the
      * `model` member of a JSON object body, when it is a `POST` with the
@@ -172,7 +175,7 @@ public class GatewayHttpClient private constructor(
      * **The model list.** A `GET` without a body whose path ends with
      * `/models` asks for the model list, which the gateway answers itself.
      * It names no model and has nothing to seal, so it is sent to the gateway as it is: no
-     * header is added to it, nothing is sealed, and no replica is selected
+     * header is added to it but those two, nothing is sealed, and no replica is selected
      * or verified. The gateway's response is returned as it is. The list
      * is not attested, and nothing depends on it: a model that it lists is
      * verified like any other when a request names it.

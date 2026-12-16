@@ -38,6 +38,7 @@ import sh.tinfoil.VerificationCheck
 import sh.tinfoil.internal.Background
 import sh.tinfoil.internal.EnclaveConnection
 import sh.tinfoil.internal.Internals
+import sh.tinfoil.internal.SdkIdentity
 import sh.tinfoil.internal.VerificationObserver
 import sh.tinfoil.internal.requireNotEmpty
 import sh.tinfoil.internal.transport.AttestedSender
@@ -440,7 +441,8 @@ internal class GatewayRouter private constructor(
      *
      * A request for the model list is the exception: it is sent to the
      * gateway as it is, and the gateway's answer is returned as it is; see
-     * [ModelList].
+     * [ModelList]. Like every request to the gateway, it carries the SDK's
+     * name and version, in place of what the caller wrote for either.
      *
      * The request is checked and prepared before any network I/O; see
      * [GatewayRequest.prepare]. Then a replica is chosen, as [candidate]
@@ -472,7 +474,10 @@ internal class GatewayRouter private constructor(
         checkOpen()
         // What the body says about itself is taken once, so that the body
         // that is examined here is the body that is sealed.
-        val settled = SettledBody.settle(request)
+        val settled = SettledBody.settle(request).newBuilder()
+            .header(DocumentFetcher.SDK_NAME_HEADER, SdkIdentity.NAME)
+            .header(DocumentFetcher.SDK_VERSION_HEADER, SdkIdentity.VERSION)
+            .build()
         // Each replica makes these checks too; here they refuse a request
         // before its body is read or a replica is looked for.
         origin.requireDestinationOf(settled, "the gateway")

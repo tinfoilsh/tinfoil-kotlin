@@ -27,6 +27,7 @@ import okio.BufferedSink
 import okio.buffer
 import okio.sink
 import okio.source
+import sh.tinfoil.internal.SdkIdentity
 import sh.tinfoil.internal.gateway.GatewayPolicy
 import sh.tinfoil.internal.gateway.GatewayRouter
 import sh.tinfoil.internal.gateway.ModelList
@@ -903,6 +904,29 @@ class GatewayHttpClientTest {
     }
 
     @Test
+    fun everyRequestToTheGatewayNamesTheSdkAndItsVersion() = test {
+        gateway.serve("m" to ("tinfoilsh/m" to listOf("a.example")))
+        val client = gateway.client()
+        // What a caller writes for the two headers is replaced.
+        fun Request.withItsOwn(): Request = newBuilder().header("Tinfoil-SDK", "another").addHeader("Tinfoil-SDK", "one-more")
+            .header("Tinfoil-SDK-Version", "0").build()
+
+        client.execute(client.post(chat()).withItsOwn()).close()
+        client.execute(client.models().withItsOwn()).close()
+
+        // The request for a replica, the sealed request and the request for
+        // the model list.
+        val sent = listOf(gateway.selections.single().request) + gateway.received.map { it.request }
+        assertEquals(listOf("/replica-attestation", "/v1/chat/completions", "/v1/models"), sent.map { it.requestUrl!!.encodedPath })
+        assertTrue(gateway.received.first().sealed)
+        for (request in sent) {
+            assertEquals(listOf(SdkIdentity.NAME), request.headers.values("Tinfoil-SDK"), request.path)
+            assertEquals(listOf(SdkIdentity.VERSION), request.headers.values("Tinfoil-SDK-Version"), request.path)
+        }
+        assertEquals("tinfoil-kt", SdkIdentity.NAME)
+    }
+
+    @Test
     fun theRecoveryTokenOfASealedResponseOpensIt() = test {
         gateway.serve("m" to ("tinfoilsh/m" to listOf("a.example")))
         val client = gateway.client()
@@ -955,6 +979,9 @@ class GatewayHttpClientTest {
                     for (header in added) {
                         assertNull(sent.getHeader(header), header)
                     }
+                    // But for the SDK's name and version.
+                    assertEquals(SdkIdentity.NAME, sent.getHeader("Tinfoil-SDK"))
+                    assertEquals(SdkIdentity.VERSION, sent.getHeader("Tinfoil-SDK-Version"))
                     assertEquals(emptyList(), client.replicas())
                 }
                 // No replica was selected or verified, and no catalog was read.

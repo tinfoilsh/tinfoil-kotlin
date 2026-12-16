@@ -174,7 +174,8 @@ A task that is named without a module runs in both modules; `:tinfoil:` or
   models is refused, not interpreted, and a request that names no model is
   refused before a replica is looked for. The one exception is a `GET`
   without a body for the model list, which the gateway answers itself: it is sent to the
-  gateway as it is, with nothing sealed and no header added, on connections
+  gateway as it is, with nothing sealed and no header added but the SDK's
+  name and version, which every request to the gateway carries, on connections
   that follow no redirect, and nothing depends on its answer. The client's cache secret never
   leaves the device; only the values that are derived from it do, in the
   body and in the cache hints, and no credential or model enters any of

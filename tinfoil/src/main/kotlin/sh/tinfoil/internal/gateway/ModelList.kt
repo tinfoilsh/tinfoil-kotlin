@@ -16,8 +16,8 @@ import java.net.Proxy
  * Such a request is a `GET` without a body: it names no model and has
  * nothing to seal, and the gateway answers it itself, as a router answers
  * it on the router route. So no replica is selected or verified for it,
- * nothing of it is sealed, and no header is added to it; its answer is the
- * gateway's own, and is not attested.
+ * nothing of it is sealed, and no header is added to it but those that
+ * name the SDK; its answer is the gateway's own, and is not attested.
  *
  * Its connections are validated as the platform validates any HTTPS
  * connection, and a redirect or an authentication challenge is never acted
